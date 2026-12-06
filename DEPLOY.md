@@ -99,3 +99,27 @@ docker compose up -d --build backend frontend   # 只重建变动的服务
 - [ ] 数据源页添加本地 nl2sql → 切换查询 → 结果正确
 - [ ] `docker compose ps` 四容器 healthy
 - [ ] 断开容器重启数据不丢：`docker compose restart` 后历史/数据源还在（volume）
+
+---
+
+## 8. 资源与带宽注意事项（2核2G / 30Mbps 轻量服务器）
+
+### 内存
+- 运行时占用约 1.4G（含基线），2G 够用；**构建瞬间（npm install/vite build）可能冲高**
+- **部署前先加 2G swap（必做）**：
+```bash
+fallocate -l 2G /swapfile && chmod 600 /swapfile
+mkswap /swapfile && swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
+free -h    # 看到 Swap: 2Gi 即成功
+```
+- 容器已限额：MySQL buffer-pool 128M、Redis maxmemory 64M
+
+### 带宽（峰值 30 Mbps ≈ 3.75 MB/s）
+- 本应用单次访问仅出 ~0.5MB（gzip后JS+API），**设计上不含视频/大文件**，带宽绰绰有余
+- Docker 拉镜像约 1GB 属**入方向**流量，通常不计入轻量套餐的流出流量包，且仅首次发生
+- **加速 + 省流量**：配置镜像加速器（/etc/docker/daemon.json）：
+```json
+{ "registry-mirrors": ["https://docker.m.daocloud.io", "https://dockerproxy.com"] }
+```
+- 日常更新（git pull + 只重建变动容器）每次仅几十 MB，不会消耗大量流量
