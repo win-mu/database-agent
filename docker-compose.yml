@@ -77,7 +77,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 6
-    restart: unless-stop
+    restart: unless-stopped
 
   frontend:
     build: ./frontend
@@ -86,7 +86,7 @@ services:
       - "${FRONTEND_PORT:-8080}:80"    # 主入口
     depends_on:
       - backend
-    restart: unless-stop
+    restart: unless-stopped
 
 volumes:
   mysql-data:
