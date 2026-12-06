@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+*.db
+logs/
+.idea/
+.vscode/
+frontend/node_modules/
+frontend/dist/
+README.md
+run_stream改造学习笔记.md

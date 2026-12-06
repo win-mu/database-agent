@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NL2SQL 流式查询 Demo</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: "Microsoft YaHei", sans-serif; background: #0f172a; color: #e2e8f0; min-height: 100vh; padding: 24px; }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  .sub { color: #94a3b8; font-size: 13px; margin-bottom: 16px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px; margin-left: 8px; }
+  .ok { background: #14532d; color: #86efac; }
+  .bad { background: #7f1d1d; color: #fca5a5; }
+  .inputrow { display: flex; gap: 10px; margin-bottom: 16px; }
+  textarea { flex: 1; height: 64px; resize: none; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #e2e8f0; font-size: 15px; font-family: inherit; }
+  button { padding: 0 28px; border: none; border-radius: 8px; background: #2563eb; color: #fff; font-size: 15px; cursor: pointer; }
+  button:disabled { background: #475569; cursor: not-allowed; }
+  #log { display: flex; flex-direction: column; gap: 10px; }
+  .card { border-radius: 8px; padding: 10px 14px; font-size: 14px; line-height: 1.6; border-left: 4px solid; background: #1e293b; }
+  .c-step    { border-color: #64748b; color: #94a3b8; }
+  .c-thought { border-color: #8b5cf6; }
+  .c-tool    { border-color: #f59e0b; }
+  .c-obs     { border-color: #475569; color: #94a3b8; white-space: pre-wrap; max-height: 140px; overflow-y: auto; }
+  .c-sql     { border-color: #22d3ee; }
+  .c-sql pre { background: #0f172a; padding: 8px 10px; border-radius: 6px; color: #67e8f9; overflow-x: auto; font-size: 13px; }
+  .c-result  { border-color: #22c55e; }
+  .c-finish  { border-color: #22c55e; background: #052e16; }
+  .c-error   { border-color: #ef4444; background: #450a0a; }
+  .title { font-weight: 600; font-size: 13px; opacity: .85; margin-bottom: 4px; }
+  table { border-collapse: collapse; margin-top: 6px; font-size: 13px; }
+  th, td { border: 1px solid #334155; padding: 4px 12px; text-align: left; }
+  th { background: #334155; }
+  .stats { font-size: 12px; color: #86efac; margin-top: 6px; }
+  .hint { color: #64748b; font-size: 12px; margin-top: 14px; }
+  .loginbar { display: flex; gap: 8px; align-items: center; margin-bottom: 14px; font-size: 13px; }
+  .loginbar input { padding: 6px 10px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #e2e8f0; }
+  .loginbar button { padding: 6px 16px; font-size: 13px; }
+  .loginbar .who { color: #86efac; }
+</style>
+</head>
+<body>
+  <h1>🤖 NL2SQL 流式查询 <span id="badge" class="badge bad">检测中…</span></h1>
+  <p class="sub">ReAct 推理过程实时可见：思考 → 调工具 → 观察 → SQL → 结果（SSE 事件流）</p>
+
+  <div class="loginbar">
+    <span id="loginState" class="who" style="display:none"></span>
+    <span id="loginForm">
+      <input id="lu" value="admin" placeholder="用户名" style="width:90px">
+      <input id="lp" type="password" value="admin123" placeholder="密码" style="width:90px">
+      <button onclick="doLogin()">登 录</button>
+    </span>
+  </div>
+
+  <div class="inputrow">
+    <textarea id="q">查询工资大于5000的员工</textarea>
+    <button id="btn" onclick="run()">查 询</button>
+  </div>
+
+  <div id="log"></div>
+  <p class="hint">接口：POST /api/query（text/event-stream，需JWT）· 事件协议见 run_stream改造学习笔记.md</p>
+
+<script>
+const logEl = document.getElementById('log');
+const btn = document.getElementById('btn');
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+// ---- JWT 登录 ----
+function token() { return localStorage.getItem('nl2sql_token') || ''; }
+function showLoginState() {
+  const st = document.getElementById('loginState');
+  const fm = document.getElementById('loginForm');
+  if (token()) { st.style.display = ''; st.textContent = '✅ 已登录'; fm.style.display = 'none'; }
+  else { st.style.display = 'none'; fm.style.display = ''; }
+}
+async function doLogin() {
+  const u = document.getElementById('lu').value.trim();
+  const p = document.getElementById('lp').value;
+  try {
+    const r = await fetch('/api/auth/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: u, password: p }),
+    });
+    if (!r.ok) { alert('用户名或密码错误'); return; }
+    const d = await r.json();
+    localStorage.setItem('nl2sql_token', d.access_token);
+    showLoginState();
+  } catch (e) { alert('登录失败: ' + e.message); }
+}
+function logout() { localStorage.removeItem('nl2sql_token'); showLoginState(); }
+
+function card(cls, title, bodyHtml) {
+  const d = document.createElement('div');
+  d.className = 'card ' + cls;
+  d.innerHTML = `<div class="title">${esc(title)}</div>${bodyHtml}`;
+  logEl.appendChild(d);
+  d.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  return d;
+}
+
+function render(ev) {
+  switch (ev.type) {
+    case 'step_start':
+      card('c-step', `第 ${ev.step} 步`, '⏳ 思考中…');
+      break;
+    case 'step':
+      if (ev.thought) card('c-thought', `🤔 思考（第${ev.step}步）`, esc(ev.thought));
+      break;
+    case 'tool':
+      card('c-tool', `🔧 调用工具 ${ev.name}`, esc(ev.input));
+      break;
+    case 'observation':
+      card('c-obs', `👀 观察 · ${ev.name}`, esc(ev.output));
+      break;
+    case 'sql':
+      card('c-sql', '🧾 生成的 SQL', `<pre>${esc(ev.sql)}</pre>`);
+      break;
+    case 'sql_preview': {
+      // 人工确认闸门：浏览器原生确认框（Vue版有正式按钮卡片）
+      const ok = window.confirm(
+        '📋 请确认执行：\n\n' + ev.nl +
+        '\n\nSQL: ' + ev.sql +
+        '\n\n超时 ' + ev.timeout + ' 秒未操作将自动取消');
+      fetch('/api/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json',
+                   'Authorization': `Bearer ${token()}` },
+        body: JSON.stringify({ confirm_id: ev.confirm_id, approve: ok }),
+      });
+      card(ok ? 'c-tool' : 'c-error',
+           ok ? '✅ 用户已确认执行' : '⛔ 用户已取消执行', esc(ev.nl));
+      break;
+    }
+    case 'result': {
+      let html = `<div>共 <b>${ev.row_count}</b> 行` + (ev.truncated ? '（仅展示前50行）' : '') + '</div>';
+      html += '<table><tr>' + ev.columns.map(c => `<th>${esc(c)}</th>`).join('') + '</tr>';
+      html += ev.rows.map(r => '<tr>' + r.map(c => `<td>${esc(c)}</td>`).join('') + '</tr>').join('');
+      html += '</table>';
+      card('c-result', '📊 查询结果', html);
+      break;
+    }
+    case 'finish':
+      card('c-finish', `✅ 完成 · ${ev.steps} 步 · ${(ev.elapsed_ms / 1000).toFixed(1)}s`, esc(ev.answer));
+      break;
+    case 'error':
+      card('c-error', '❌ 错误', esc(ev.message));
+      break;
+  }
+}
+
+async function run() {
+  const question = document.getElementById('q').value.trim();
+  if (!question) return;
+  if (!token()) { alert('请先登录'); return; }
+  logEl.innerHTML = '';
+  btn.disabled = true;
+  btn.textContent = '查询中…';
+  try {
+    const resp = await fetch('/api/query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json',
+                 'Authorization': `Bearer ${token()}` },
+      body: JSON.stringify({ question }),
+    });
+    if (resp.status === 401) {
+      localStorage.removeItem('nl2sql_token');
+      showLoginState();
+      card('c-error', '401 未授权', '登录已失效，请重新登录');
+      return;
+    }
+    if (!resp.ok) {                                   // 422 参数错误等
+      card('c-error', `HTTP ${resp.status}`, esc(await resp.text()));
+      return;
+    }
+    // fetch 流式读取（EventSource 不支持 POST，所以手动解析 SSE）
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) >= 0) {        // SSE 以空行分隔消息
+        const chunk = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        let dataLine = '';
+        for (const line of chunk.split('\n')) {
+          if (line.startsWith('data: ')) dataLine = line.slice(6);
+          // event: 行被忽略——类型已在 JSON 的 type 字段里
+        }
+        if (dataLine) render(JSON.parse(dataLine));
+      }
+    }
+  } catch (e) {
+    card('c-error', '连接异常', esc(e.message));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '查 询';
+  }
+}
+
+// 启动时探活 + 恢复登录态
+showLoginState();
+fetch('/health').then(r => r.json()).then(d => {
+  const b = document.getElementById('badge');
+  if (d.agent_ready) { b.textContent = 'Agent 就绪'; b.className = 'badge ok'; }
+  else { b.textContent = 'Agent 未就绪'; b.className = 'badge bad'; b.title = d.error || ''; }
+}).catch(() => {});
+</script>
+</body>
+</html>

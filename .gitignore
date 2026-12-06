@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 环境与IDE
+.env
+.idea/
+.vscode/
+
+# 本地数据库/日志/缓存
+*.log
+*.db
+*.rdb
+logs/
+history.db
+chroma_db/
+
+# 其他项目（实习平台在独立目录，不进本仓库）
+shixi/
+
+# 前端
+frontend/node_modules/
+frontend/dist/
