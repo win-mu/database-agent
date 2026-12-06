@@ -31,6 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from src.store import HistoryStore
+from src.datasources import DatasourceStore, test_connection as ds_test_connection
 
 load_dotenv()
 
@@ -118,10 +119,15 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             app.state.agent_error = str(e)
             logger.error("Agent 初始化失败(降级启动): %s", e)
         app.state.agent_lock = threading.Lock()
-        # 查询历史库（线程安全：每次操作独立连接）
-        app.state.history = HistoryStore(
-            os.getenv("HISTORY_DB", str(ROOT / "history.db")))
-        logger.info("查询历史库: %s", os.getenv("HISTORY_DB", str(ROOT / "history.db")))
+        # 查询历史 + 数据源（同一 SQLite 文件，线程安全：每次操作独立连接）
+        db_path = os.getenv("HISTORY_DB", str(ROOT / "history.db"))
+        app.state.history = HistoryStore(db_path)
+        app.state.datasources = DatasourceStore(db_path)
+        # 记录 .env 默认数据源配置——查询不指定数据源时回到它
+        app.state.default_db_config = getattr(app.state.agent, "db_tool", None)
+        if app.state.default_db_config is not None:
+            app.state.default_db_config = app.state.default_db_config.config
+        logger.info("查询历史库: %s", db_path)
         yield
 
     app = FastAPI(title="NL2SQL 流式查询服务", version="0.2.0", lifespan=lifespan)
@@ -129,6 +135,7 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
     # ================= 模型 =================
     class QueryReq(BaseModel):
         question: str = Field(min_length=1, max_length=500)
+        datasource_id: Optional[int] = None   # None = 用 .env 默认数据源
 
     class LoginReq(BaseModel):
         username: str
@@ -137,6 +144,14 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
     class ConfirmReq(BaseModel):
         confirm_id: str
         approve: bool
+
+    class DatasourceReq(BaseModel):
+        name: str = Field(min_length=1, max_length=50)
+        host: str = Field(min_length=1, max_length=255)
+        port: int = Field(default=3306, ge=1, le=65535)
+        username: str = Field(min_length=1, max_length=64)
+        password: str = Field(min_length=1, max_length=256)
+        dbname: str = Field(min_length=1, max_length=128)
 
     # ================= JWT =================
     def issue_token(username: str) -> str:
@@ -187,7 +202,41 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         agent_error = getattr(app.state, "agent_error", None)
         lock: threading.Lock = app.state.agent_lock
         store: HistoryStore = app.state.history
+        ds_store: DatasourceStore = app.state.datasources
         question = req.question.strip()
+        ds_id = req.datasource_id
+
+        def switch_datasource() -> Optional[str]:
+            """在锁内切换数据源；返回 None=成功，否则返回错误信息。
+            换库必须同步重置 Schema 缓存——表结构是上一个库的。"""
+            if agent is None or not hasattr(agent, "db_tool"):
+                return None
+            if ds_id is None:
+                # 回到 .env 默认数据源
+                target_cfg = app.state.default_db_config
+            else:
+                ds = ds_store.get(ds_id)
+                if ds is None:
+                    return "数据源不存在"
+                try:
+                    password = DatasourceStore.decrypt(ds["password_enc"])
+                except ValueError as e:
+                    return str(e)
+                target_cfg = _build_config_from_ds(ds, password)
+
+            cur = agent.db_tool.config
+            changed = (cur.host != target_cfg.host or
+                       int(cur.port) != int(target_cfg.port) or
+                       cur.database != target_cfg.database or
+                       cur.username != target_cfg.username)
+            if changed:
+                agent.db_tool.disconnect()        # 断开旧库连接
+                agent.db_tool.config = target_cfg
+                agent.schema_cache = None         # Schema 属于上一个库
+                agent.schema_map = None
+                logger.info("数据源切换 -> %s:%s/%s",
+                            target_cfg.host, target_cfg.port, target_cfg.database)
+            return None
 
         def event_stream():
             events = []
@@ -202,8 +251,13 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
                                 "message": f"Agent未初始化: {agent_error}"})
                 else:
                     with lock:                      # 串行化，防执行历史交叉污染
-                        for ev in agent.run_stream(question):
-                            yield push(ev)
+                        err = switch_datasource()   # 锁内切库，与 run_stream 串行
+                        if err:
+                            yield push({"type": "error",
+                                        "message": f"数据源错误: {err}"})
+                        else:
+                            for ev in agent.run_stream(question):
+                                yield push(ev)
                 # 终态由 run_stream 保证（finish/error）
             except Exception as e:
                 logger.exception("查询流异常")
@@ -241,6 +295,56 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
                 "X-Accel-Buffering": "no",
             },
         )
+
+    # ================= 数据源管理（多数据源 NL2SQL） =================
+    def _build_config_from_ds(ds: dict, password: str):
+        """数据源记录 → DatabaseConfig（查询切换用）"""
+        from src.config import DatabaseConfig
+        return DatabaseConfig(
+            host=ds["host"], port=int(ds["port"]), database=ds["dbname"],
+            username=ds["username"], password=password)
+
+    @app.get("/api/datasources")
+    def datasource_list(user: str = Depends(current_user)):
+        # ★密码永不回显：列表只含掩码占位
+        return {"items": app.state.datasources.list()}
+
+    @app.post("/api/datasources")
+    def datasource_create(req: DatasourceReq, user: str = Depends(current_user)):
+        """添加数据源：先测试连通（连不上不入库），密码 Fernet 加密落库"""
+        result = ds_test_connection(req.host, req.port, req.username,
+                                    req.password, req.dbname)
+        if not result["ok"]:
+            raise HTTPException(400, result["message"])
+        ds_id = app.state.datasources.create(
+            name=req.name, host=req.host, port=req.port,
+            username=req.username, password=req.password, dbname=req.dbname)
+        app.state.datasources.record_test(ds_id, True, result["message"])
+        logger.info("数据源新增: %s@%s:%s/%s by %s",
+                    req.username, req.host, req.port, req.dbname, user)
+        return {"id": ds_id, "ok": True, **result}
+
+    @app.post("/api/datasources/{ds_id}/test")
+    def datasource_test(ds_id: int, user: str = Depends(current_user)):
+        """重新测试已有数据源连通性"""
+        ds = app.state.datasources.get(ds_id)
+        if ds is None:
+            raise HTTPException(404, "数据源不存在")
+        try:
+            password = DatasourceStore.decrypt(ds["password_enc"])
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        result = ds_test_connection(ds["host"], ds["port"], ds["username"],
+                                    password, ds["dbname"])
+        app.state.datasources.record_test(ds_id, result["ok"], result["message"])
+        return {"id": ds_id, **result}
+
+    @app.delete("/api/datasources/{ds_id}")
+    def datasource_delete(ds_id: int, user: str = Depends(current_user)):
+        if not app.state.datasources.delete(ds_id):
+            raise HTTPException(404, "数据源不存在")
+        logger.info("数据源删除: id=%s by %s", ds_id, user)
+        return {"ok": True}
 
     @app.post("/api/confirm")
     def confirm(req: ConfirmReq, user: str = Depends(current_user)):

@@ -1,0 +1,151 @@
+"""
+数据源管理：让平台可接入"别人的 MySQL 数据库"（多数据源 NL2SQL）
+
+安全三原则（面试就讲这三条）：
+1. 密码 Fernet 加密落库，密钥由 NL2SQL_SECRET 派生（环境变量），接口永不回显密码
+2. 只读双保险：应用层三层 SQL 校验（AST/关键字/LIMIT）+ 建议对方创建只读账号
+   （GRANT SELECT ON ...），平台绝不提供任何写能力
+3. 连接先测试再入库——坏连接进不来；仅支持 MySQL 协议（pymysql），收敛攻击面
+
+存储：与查询历史同一个 SQLite 文件（表 datasources），每次操作独立连接（跨线程安全）。
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import sqlite3
+from datetime import datetime
+from typing import Optional, List, Dict, Any
+
+from cryptography.fernet import Fernet, InvalidToken
+
+
+def _fernet() -> Fernet:
+    """密钥派生：SHA256(NL2SQL_SECRET) → Fernet key
+    换 NL2SQL_SECRET 会导致旧密码解不开（fail loud，不是静默失败）"""
+    secret = os.getenv("NL2SQL_SECRET", "dev-secret-change-me-32bytes!!")
+    key = base64.urlsafe_b64encode(hashlib.sha256(secret.encode()).digest())
+    return Fernet(key)
+
+
+class DatasourceStore:
+    def __init__(self, path: str):
+        self.path = path
+        self._ensure()
+
+    def _conn(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.path, timeout=10, check_same_thread=False)
+
+    def _ensure(self):
+        with self._conn() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS datasources (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    port INTEGER NOT NULL DEFAULT 3306,
+                    username TEXT NOT NULL,
+                    password_enc TEXT NOT NULL,      -- Fernet 密文
+                    dbname TEXT NOT NULL,
+                    last_test_at TEXT,               -- 最近测试时间
+                    last_test_ok INTEGER,            -- 最近测试结果
+                    last_test_msg TEXT,              -- 最近测试信息(表数/错误)
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+    # ---------- 加解密 ----------
+    @staticmethod
+    def encrypt(password: str) -> str:
+        return _fernet().encrypt(password.encode()).decode()
+
+    @staticmethod
+    def decrypt(password_enc: str) -> str:
+        try:
+            return _fernet().decrypt(password_enc.encode()).decode()
+        except InvalidToken:
+            raise ValueError("密码解密失败：NL2SQL_SECRET 是否已变更？")
+
+    # ---------- CRUD ----------
+    def create(self, name: str, host: str, port: int, username: str,
+               password: str, dbname: str) -> int:
+        with self._conn() as conn:
+            cur = conn.execute(
+                "INSERT INTO datasources "
+                "(name, host, port, username, password_enc, dbname, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (name, host, int(port), username, self.encrypt(password),
+                 dbname, datetime.now().isoformat(timespec="seconds")))
+            return cur.lastrowid
+
+    def list(self) -> List[dict]:
+        """列表：★密码永不回显（只给掩码占位，前端也不该拿到密文）"""
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT id, name, host, port, username, dbname, "
+                "last_test_ok, last_test_msg, last_test_at, created_at "
+                "FROM datasources ORDER BY id DESC").fetchall()
+        cols = ["id", "name", "host", "port", "username", "dbname",
+                "last_test_ok", "last_test_msg", "last_test_at", "created_at"]
+        items = []
+        for r in rows:
+            d = dict(zip(cols, r))
+            d["password_mask"] = "****"     # 明确占位，杜绝密文外泄
+            items.append(d)
+        return items
+
+    def get(self, ds_id: int) -> Optional[dict]:
+        with self._conn() as conn:
+            cur = conn.execute("SELECT * FROM datasources WHERE id=?", (ds_id,))
+            row = cur.fetchone()
+            if row is None:
+                return None
+            cols = [d[0] for d in cur.description]
+        return dict(zip(cols, row))          # 含 password_enc，仅服务端内部用
+
+    def delete(self, ds_id: int) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM datasources WHERE id=?", (ds_id,))
+            return cur.rowcount > 0
+
+    def record_test(self, ds_id: int, ok: bool, msg: str):
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE datasources SET last_test_ok=?, last_test_msg=?, "
+                "last_test_at=? WHERE id=?",
+                (1 if ok else 0, msg[:200],
+                 datetime.now().isoformat(timespec="seconds"), ds_id))
+
+
+def test_connection(host: str, port: int, username: str,
+                    password: str, dbname: str) -> Dict[str, Any]:
+    """测试连接：连通 + 读 Schema 试算。返回 {ok, message, tables, columns}"""
+    import pymysql
+    conn = None
+    try:
+        conn = pymysql.connect(
+            host=host, port=int(port), user=username, password=password,
+            database=dbname, charset="utf8mb4",
+            connect_timeout=5, read_timeout=10)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM information_schema.tables "
+                "WHERE table_schema = DATABASE()")
+            tables = cur.fetchone()[0]
+            cur.execute(
+                "SELECT COUNT(*) FROM information_schema.columns "
+                "WHERE table_schema = DATABASE()")
+            columns = cur.fetchone()[0]
+        return {"ok": True,
+                "message": f"连接成功，{tables} 张表 / {columns} 个字段",
+                "tables": tables, "columns": columns}
+    except Exception as e:
+        return {"ok": False, "message": f"连接失败: {str(e)[:150]}"}
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass

@@ -765,6 +765,106 @@ def test_confirm_gate():
         return False
 
 
+def test_datasource():
+    """测试数据源管理：加密/掩码/测试连接/查询切换（离线+真实本地MySQL）"""
+    print("\n" + "=" * 60)
+    print("测试13: 数据源管理(离线+本地MySQL)")
+    print("=" * 60)
+
+    try:
+        import os
+        import tempfile
+        from fastapi.testclient import TestClient
+        from server import create_app
+        from src.config import DatabaseConfig
+
+        script = [
+            "Thought: 取表\nAction: GetSchema[]",
+            "Thought: 生成\nAction: GenerateSQL[查员工]",
+            "Thought: 执行\nAction: ExecuteQuery[生成的SQL: SELECT NAME FROM EMPLOYEES LIMIT 5]",
+            "Thought: 完成\nFinish[查询完成]",
+        ]
+        cfg = DatabaseConfig()          # .env 的真实本地 MySQL 配置
+
+        def factory():
+            return DatabaseAgent(name="DSTest", llm=FakeLLM(script),
+                                 db_config=cfg, max_steps=8)
+
+        db_path = tempfile.mktemp(suffix=".db")
+        os.environ["HISTORY_DB"] = db_path
+        app = create_app(agent_factory=factory)
+
+        with TestClient(app) as client:
+            # 1) 未登录 → 401
+            r = client.get("/api/datasources")
+            assert r.status_code == 401
+            print("✅ 未登录: 401")
+
+            lr = client.post("/api/auth/login",
+                             json={"username": "admin", "password": "admin123"})
+            H = {"Authorization": f"Bearer {lr.json()['access_token']}"}
+
+            # 2) 添加真实可达的数据源（本地 nl2sql）→ 自动测试通过
+            r = client.post("/api/datasources", headers=H, json={
+                "name": "本地演示库", "host": cfg.host, "port": cfg.port,
+                "username": cfg.username, "password": cfg.password,
+                "dbname": cfg.database})
+            assert r.status_code == 200, r.text
+            d = r.json()
+            assert d["ok"] and d["tables"] >= 3, d
+            ds_id = d["id"]
+            print(f"✅ 添加数据源: 自动测试通过（{d['tables']}张表）")
+
+            # 3) 列表：密码掩码、无明文落库
+            r = client.get("/api/datasources", headers=H)
+            items = r.json()["items"]
+            assert items[0]["password_mask"] == "****"
+            raw = open(db_path, "rb").read()
+            assert cfg.password.encode() not in raw, "★密码明文落库!"
+            print("✅ 列表掩码 + 密码加密落库（文件中无明文）")
+
+            # 4) 坏连接 → 400 不入库
+            r = client.post("/api/datasources", headers=H, json={
+                "name": "坏连接", "host": "127.0.0.1", "port": 1,
+                "username": "x", "password": "x", "dbname": "x"})
+            assert r.status_code == 400
+            assert len(client.get("/api/datasources", headers=H).json()["items"]) == 1
+            print("✅ 坏连接: 400且不入库")
+
+            # 5) 重新测试已有数据源
+            r = client.post(f"/api/datasources/{ds_id}/test", headers=H)
+            assert r.status_code == 200 and r.json()["ok"], r.text
+            print("✅ 重新测试: 连通")
+
+            # 6) 带 datasource_id 查询 → 完整 SSE 流程（真实连该库）
+            r = client.post("/api/query", headers=H,
+                            json={"question": "查询员工", "datasource_id": ds_id})
+            assert r.status_code == 200 and "event: finish" in r.text, r.text[:300]
+            print("✅ 切换数据源查询: SSE完整跑通(finish终态)")
+
+            # 7) 不带 datasource_id → 回到默认数据源，同样跑通
+            r = client.post("/api/query", headers=H, json={"question": "查询员工"})
+            assert r.status_code == 200 and "event: finish" in r.text
+            print("✅ 回切默认数据源: SSE完整跑通")
+
+            # 8) 不存在的数据源 → error 终态不悬挂
+            r = client.post("/api/query", headers=H,
+                            json={"question": "x", "datasource_id": 99999})
+            assert "数据源错误" in r.text or "error" in r.text
+            print("✅ 不存在数据源: error终态不悬挂")
+
+            # 9) 删除
+            r = client.delete(f"/api/datasources/{ds_id}", headers=H)
+            assert r.status_code == 200
+            assert len(client.get("/api/datasources", headers=H).json()["items"]) == 0
+            print("✅ 删除数据源")
+
+        return True
+    except Exception as e:
+        print(f"❌ 数据源测试失败: {e}")
+        return False
+
+
 def main():
     """运行所有测试"""
     print("🧪 数据库Agent助手 - 测试套件")
@@ -784,6 +884,7 @@ def main():
     results.append(("动态Few-shot检索", test_dynamic_fewshot()))
     results.append(("SQL审查层", test_sql_review))
     results.append(("人工确认闸门", test_confirm_gate))
+    results.append(("数据源管理", test_datasource))
 
     print("\n" + "=" * 60)
     print("测试结果汇总")

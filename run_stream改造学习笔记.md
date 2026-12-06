@@ -1138,3 +1138,71 @@ https://gitee.com/win_mu/database-agent.git
 - 新增第4条（**人工确认闸门**）——本项目独有、竞品少见的交互设计
 - 新增 Web 交付内容（SSE/JWT/历史/日志/Docker）——原版完全没有"能用的产品"这层
 - 测试口径：**10组场景**（含全部离线回归），比"4类场景"更准确也更有分量
+
+---
+
+# 十五、多数据源接入（数据源管理模块）
+
+> 改动文件：新增 `src/datasources.py`；`server.py`（4个端点 + 查询切库）；
+> 前端 `components/Datasources.vue` + `Home.vue`（数据源页签+选择器）；`test.py`（测试13）
+> 动机：用户提出"搞个接口让别人的数据库连进来"——单库工具 → 多数据源 NL2SQL 平台
+
+## 15.1 架构：改一处，全链路自动跟随
+
+```
+POST /api/query {question, datasource_id}
+   └─ 锁内 switch_datasource():
+        ├─ datasource_id=None → 回 .env 默认配置
+        └─ 指定id → 解密密码 → DatabaseConfig(对方的库)
+             ├─ 断开旧库连接
+             └─ 重置 schema_cache / schema_map ← 关键！Schema属于上一个库
+   └─ run_stream 正常跑：
+        get_schema_map() 拉对方库的 information_schema
+        → 提示词动态注入新Schema / 字段校验按新Schema / 缓存键含host:port:db自动隔离
+```
+
+**为什么工作量可控**：`DatabaseConfig` 本来就是可注入对象、Schema 本来就是运行时读的、
+缓存键本来带库名——**当初的"可插拔"设计在这里兑现了**。
+
+## 15.2 安全三原则（面试就讲这三条）
+
+1. **密码 Fernet 加密落库**：密钥 = SHA256(NL2SQL_SECRET) 派生，接口只回显 `****`，
+   列表响应永不带密文；SECRET 变更 → 解密 fail loud（明确报错，不静默）；
+2. **只读双保险**：应用层三层 SQL 校验（已有）+ 引导对方创建只读账号
+   （`GRANT SELECT`，添加对话框里直接给出建号语句）——平台零写能力；
+3. **先测试后入库**：创建时先真连一次（connect_timeout=5），连不上 400 不入库，
+   坏连接进不来；仅支持 MySQL 协议（pymysql），收敛攻击面。
+
+**诚实边界**：任意 host 连接存在内网探测（类 SSRF）面——演示版可接受，
+生产要加 IP 白名单，README/对答卡里如实说明。
+
+## 15.3 测试（测试13：数据源管理，9断言全过）
+
+| 断言 | 验证点 |
+|---|---|
+| 未登录 401 | 鉴权 |
+| 添加真实库 → 自动测试通过（5张表） | 连通+Schema读取 |
+| 列表掩码 + **文件中无密码明文** | 加密落库（读sqlite字节断言） |
+| 坏连接(127.0.0.1:1) → 400 且不入库 | 先测试后保存 |
+| 重新测试 → 连通 | 复测接口 |
+| **带 datasource_id 查询 → SSE finish 终态** | ★切库跑通完整链路 |
+| 回切默认数据源 → SSE finish | 默认配置恢复 |
+| 不存在id → error 终态不悬挂 | 三重终态原则 |
+| 删除 → 列表清空 | CRUD 收尾 |
+
+**全量13组：除"SQL生成"(需真实LLM网络)外全部 PASS**；
+`npm run build` 4.26s ✅
+
+## 15.4 踩坑记录：Edit 工具吞文件
+
+重新插入测试函数时用了 `old_string="def main():"` 这种**单行锚点**——
+匹配到错误位置，**一次 Edit 删掉了 test.py 738 行**。
+教训：**给大文件做插入，锚点必须是多行唯一片段**（如
+`def main():\n    """运行所有测试"""`），且**操作前确认 git 里有可恢复的提交**——
+这次靠 `git checkout HEAD -- test.py` 完整找回。**先提交、再改文件，永远是对的。**
+
+## 15.5 简历增量（数据源模块）
+
+> "设计多数据源接入：连接信息 Fernet 加密存储、密码永不回显、先测试后入库；
+> 查询按数据源切换并自动重读 information_schema——Schema注入、字段校验、
+> 缓存隔离全链路自动跟随；只读三层校验 + 引导创建 GRANT SELECT 只读账号双保险。"
