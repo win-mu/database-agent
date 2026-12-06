@@ -8,7 +8,7 @@ COPY requirements.txt .
 RUN pip install -i https://mirrors.aliyun.com/pypi/simple/ --no-cache-dir -r requirements.txt
 
 COPY src/ ./src/
-COPY tests/ ./tests/
+COPY test.py ./test.py
 COPY server.py main.py demo.html ./
 
 # 历史库/日志目录（数据卷挂载点）
