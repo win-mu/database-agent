@@ -20,7 +20,7 @@ services:
       - --max-connections=60
       - --performance-schema=OFF           # 省 ~100M 内存
     ports:
-      - "3306:3306"
+      - "${MYSQL_PORT:-127.0.0.1:3306}:3306"   # 默认只绑本机，不暴露公网
     volumes:
       - mysql-data:/var/lib/mysql
       # 首次启动自动执行演示数据（建表+种子）
@@ -36,7 +36,7 @@ services:
     container_name: nl2sql-redis
     command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
     ports:
-      - "6379:6379"
+      - "${REDIS_PORT:-127.0.0.1:6379}:6379"   # 默认只绑本机
     volumes:
       - redis-data:/data
     healthcheck:
@@ -63,7 +63,7 @@ services:
       QUERY_LOG: /app/logs/queries.jsonl
       NL2SQL_SECRET: ${NL2SQL_SECRET:-change-me-32bytes-in-production!!}
     ports:
-      - "8000:8000"               # 暴露 API 文档便于调试
+      - "${BACKEND_PORT:-8000}:8000"   # 端口可配（同机多项目用）
     volumes:
       - backend-data:/data        # 查询历史持久化（重建容器不丢）
       - backend-logs:/app/logs    # 结构化日志持久化
@@ -83,7 +83,7 @@ services:
     build: ./frontend
     container_name: nl2sql-frontend
     ports:
-      - "8080:80"                 # 主入口
+      - "${FRONTEND_PORT:-8080}:80"    # 主入口
     depends_on:
       - backend
     restart: unless-stop
