@@ -63,7 +63,9 @@ services:
       QUERY_LOG: /app/logs/queries.jsonl
       NL2SQL_SECRET: ${NL2SQL_SECRET:-change-me-32bytes-in-production!!}
     ports:
-      - "${BACKEND_PORT:-8000}:8000"   # 端口可配（同机多项目用）
+      # 只绑本机：外部必须走 Nginx(:8080) 才能到 API——
+      # 直连 8000 会绕过反代，转发头可被伪造（限流 IP 可刷）；要看 /docs 用 SSH 隧道
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     volumes:
       - backend-data:/data        # 查询历史持久化（重建容器不丢）
       - backend-logs:/app/logs    # 结构化日志持久化

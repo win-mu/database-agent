@@ -1,0 +1,132 @@
+"""
+用户账户：开放注册 + pbkdf2 口令散列（标准库 hashlib，零新依赖）
+
+安全约定：
+1. 口令只存 pbkdf2_sha256 散列（每用户随机盐 16B / 12 万轮），永不明文
+2. 比对用 hmac.compare_digest，防时序侧信道
+3. admin 账号启动时从 .env 播种（NL2SQL_USERNAME/PASSWORD），role=admin；
+   开放注册的用户一律 role=user
+4. 与查询历史/数据源同库（history.db），每次操作独立连接（跨线程安全）
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import sqlite3
+from datetime import datetime
+from typing import Optional, Dict, Any
+
+_PBKDF2_ROUNDS = 120_000
+_USERNAME_RE = re.compile(r"^[\w.\-一-龥]{2,32}$")   # 中英文/数字/._-，2~32位
+
+
+def hash_password(password: str) -> tuple[str, str]:
+    """返回 (salt_hex, hash_hex)"""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _PBKDF2_ROUNDS)
+    return salt.hex(), dk.hex()
+
+
+def verify_password(password: str, salt_hex: str, hash_hex: str) -> bool:
+    try:
+        salt = bytes.fromhex(salt_hex)
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _PBKDF2_ROUNDS)
+        return hmac.compare_digest(dk.hex(), hash_hex)
+    except Exception:
+        return False
+
+
+class UserStore:
+    def __init__(self, path: str):
+        self.path = path
+        self._ensure()
+
+    def _conn(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.path, timeout=10, check_same_thread=False)
+
+    def _ensure(self):
+        with self._conn() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    password_salt TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'user',
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+    # ---------- 播种 / 注册 ----------
+    def seed_admin(self, username: str, password: str) -> bool:
+        """启动幂等播种：.env 管理员不存在则创建（role=admin）"""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM users WHERE username=?", (username,)).fetchone()
+            if row is not None:
+                return False
+            salt, h = hash_password(password)
+            conn.execute(
+                "INSERT INTO users (username, password_salt, password_hash, role, created_at) "
+                "VALUES (?,?,?,?,?)",
+                (username, salt, h, "admin",
+                 datetime.now().isoformat(timespec="seconds")))
+            return True
+
+    def create(self, username: str, password: str) -> Optional[str]:
+        """注册；成功返回 None，失败返回错误信息"""
+        username = (username or "").strip()
+        if not _USERNAME_RE.match(username):
+            return "用户名需为2~32位中文/英文/数字/._-"
+        if not password or len(password) < 6 or len(password) > 128:
+            return "密码长度需为6~128位"
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM users WHERE username=?", (username,)).fetchone()
+            if row is not None:
+                return "用户名已存在"
+            salt, h = hash_password(password)
+            try:
+                conn.execute(
+                    "INSERT INTO users (username, password_salt, password_hash, role, created_at) "
+                    "VALUES (?,?,?,?,?)",
+                    (username, salt, h, "user",
+                     datetime.now().isoformat(timespec="seconds")))
+            except sqlite3.IntegrityError:
+                return "用户名已存在"
+            return None
+
+    # ---------- 登录 / 改密 ----------
+    def verify(self, username: str, password: str) -> Optional[Dict[str, Any]]:
+        """校验口令；通过返回 {username, role}，失败返回 None"""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT password_salt, password_hash, role FROM users WHERE username=?",
+                (username.strip(),)).fetchone()
+        if row is None:
+            return None
+        if not verify_password(password, row[0], row[1]):
+            return None
+        return {"username": username.strip(), "role": row[2]}
+
+    def change_password(self, username: str, old_password: str,
+                        new_password: str) -> tuple[bool, str]:
+        """改密码：校验旧口令后替换散列"""
+        if not new_password or len(new_password) < 6 or len(new_password) > 128:
+            return False, "新密码长度需为6~128位"
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT password_salt, password_hash FROM users WHERE username=?",
+                (username,)).fetchone()
+            if row is None:
+                return False, "用户不存在"
+            if not verify_password(old_password, row[0], row[1]):
+                return False, "原密码错误"
+            salt, h = hash_password(new_password)
+            conn.execute(
+                "UPDATE users SET password_salt=?, password_hash=? WHERE username=?",
+                (salt, h, username))
+            return True, "密码已更新"

@@ -9,7 +9,10 @@
         <span :class="{ on: tab === 'datasources' }"
               @click="switchDatasources">数据源</span>
       </nav>
-      <span class="user">{{ username }}
+      <span class="user">
+        {{ username }}
+        <el-tag v-if="role === 'admin'" size="small" type="warning">管理员</el-tag>
+        <el-button link type="primary" @click="pwdDlg = true">改密</el-button>
         <el-button link type="primary" @click="logout">退出</el-button>
       </span>
     </header>
@@ -48,13 +51,29 @@
 
     <!-- ===== 历史页 ===== -->
     <main v-else-if="tab === 'history'" class="body">
+      <div class="histbar">
+        <span class="hinthist" v-if="role === 'admin'">
+          管理员视图：可见全部账户（含已删除），点行回放，可恢复
+        </span>
+        <span class="hinthist" v-else>仅显示你自己的查询历史</span>
+        <el-popconfirm title="清空你的全部历史？（管理员仍可看见并恢复）"
+                       @confirm="clearHistory">
+          <template #reference>
+            <el-button type="danger" size="small" plain>清空我的历史</el-button>
+          </template>
+        </el-popconfirm>
+      </div>
       <el-table :data="history" v-loading="histLoading" stripe
                 @row-click="openDetail" class="hist">
         <el-table-column prop="created_at" label="时间" width="170" />
-        <el-table-column prop="question" label="问题" min-width="220" show-overflow-tooltip />
-        <el-table-column label="状态" width="90">
+        <el-table-column prop="username" label="用户" width="100"
+                         v-if="role === 'admin'" />
+        <el-table-column prop="question" label="问题" min-width="200" show-overflow-tooltip />
+        <el-table-column label="状态" width="100">
           <template #default="{ row }">
-            <el-tag size="small" :type="row.status === 'success' ? 'success' : 'danger'">
+            <el-tag v-if="row.deleted" size="small" type="info">已删除</el-tag>
+            <el-tag v-else size="small"
+                    :type="row.status === 'success' ? 'success' : 'danger'">
               {{ row.status === 'success' ? '成功' : '失败' }}
             </el-tag>
           </template>
@@ -66,6 +85,18 @@
           </template>
         </el-table-column>
         <el-table-column prop="row_count" label="行数" width="70" />
+        <el-table-column label="操作" width="90" fixed="right">
+          <template #default="{ row }">
+            <el-popconfirm v-if="!row.deleted" title="删除这条历史？"
+                           @confirm.stop="removeOne(row)">
+              <template #reference>
+                <el-button link type="danger" @click.stop>删除</el-button>
+              </template>
+            </el-popconfirm>
+            <el-button v-else-if="role === 'admin'" link type="primary"
+                       @click.stop="restoreOne(row)">恢复</el-button>
+          </template>
+        </el-table-column>
       </el-table>
       <el-pagination v-model:current-page="histPage" :page-size="10"
                      :total="histTotal" layout="total, prev, pager, next"
@@ -80,10 +111,12 @@
     <!-- 历史详情：完整事件回放 -->
     <el-drawer v-model="detailOpen" size="640px" :title="detail.question">
       <div class="detail-meta">
-        <el-tag :type="detail.status === 'success' ? 'success' : 'danger'">
+        <el-tag v-if="detail.deleted" type="info">已删除</el-tag>
+        <el-tag v-else :type="detail.status === 'success' ? 'success' : 'danger'">
           {{ detail.status === 'success' ? '成功' : '失败' }}
         </el-tag>
         <span>{{ detail.created_at }}</span>
+        <span v-if="detail.username">· {{ detail.username }}</span>
         <span v-if="detail.steps">· {{ detail.steps }} 步</span>
         <span v-if="detail.elapsed_ms">· {{ (detail.elapsed_ms / 1000).toFixed(1) }}s</span>
         <span v-if="detail.row_count != null">· {{ detail.row_count }} 行</span>
@@ -93,11 +126,35 @@
                    :replay="true" />
       </div>
     </el-drawer>
+
+    <!-- 改密码 -->
+    <el-dialog v-model="pwdDlg" title="修改密码" width="400px">
+      <el-form :model="pwdForm" label-width="80px">
+        <el-form-item label="原密码" required>
+          <el-input v-model="pwdForm.old_password" type="password"
+                    show-password autocomplete="current-password" />
+        </el-form-item>
+        <el-form-item label="新密码" required>
+          <el-input v-model="pwdForm.new_password" type="password" show-password
+                    placeholder="至少6位" autocomplete="new-password" />
+        </el-form-item>
+        <el-form-item label="确认新密码" required>
+          <el-input v-model="pwdForm.confirm" type="password" show-password
+                    autocomplete="new-password" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="pwdDlg = false">取消</el-button>
+        <el-button type="primary" :loading="pwdSaving" @click="changePwd">
+          确认修改
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
+import { onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import api from '../api'
@@ -106,6 +163,7 @@ import Datasources from '../components/Datasources.vue'
 
 const router = useRouter()
 const username = localStorage.getItem('nl2sql_user') || 'admin'
+const role = localStorage.getItem('nl2sql_role') || 'user'
 
 const tab = ref('query')
 const question = ref('查询工资大于5000的员工')
@@ -208,7 +266,7 @@ async function loadHistory() {
 
 function switchHistory() {
   tab.value = 'history'
-  if (!history.value.length) loadHistory()
+  loadHistory()          // 每次进入都刷新（删除/恢复后回来也是最新的）
 }
 
 function switchDatasources() {
@@ -223,9 +281,64 @@ async function openDetail(row) {
   } catch { /* 拦截器已提示 */ }
 }
 
+async function removeOne(row) {
+  try {
+    await api.delete(`/history/${row.id}`)
+    ElMessage.success('已删除（管理员仍可看见并恢复）')
+    loadHistory()
+  } catch { /* 拦截器已提示 */ }
+}
+
+async function clearHistory() {
+  try {
+    const { data } = await api.delete('/history')
+    ElMessage.success(`已清空 ${data.cleared} 条（软删除，管理员可恢复）`)
+    histPage.value = 1
+    loadHistory()
+  } catch { /* 拦截器已提示 */ }
+}
+
+async function restoreOne(row) {
+  try {
+    await api.post(`/history/${row.id}/restore`)
+    ElMessage.success('已恢复')
+    loadHistory()
+  } catch { /* 拦截器已提示 */ }
+}
+
+// ---- 改密码 ----
+const pwdDlg = ref(false)
+const pwdSaving = ref(false)
+const pwdForm = reactive({ old_password: '', new_password: '', confirm: '' })
+
+async function changePwd() {
+  if (!pwdForm.old_password || !pwdForm.new_password) {
+    return ElMessage.warning('请填写原密码和新密码')
+  }
+  if (pwdForm.new_password.length < 6) {
+    return ElMessage.warning('新密码至少6位')
+  }
+  if (pwdForm.new_password !== pwdForm.confirm) {
+    return ElMessage.warning('两次新密码不一致')
+  }
+  pwdSaving.value = true
+  try {
+    await api.post('/auth/password', {
+      old_password: pwdForm.old_password,
+      new_password: pwdForm.new_password,
+    })
+    ElMessage.success('密码已修改')
+    pwdDlg.value = false
+    pwdForm.old_password = pwdForm.new_password = pwdForm.confirm = ''
+  } catch { /* 拦截器已提示 */ } finally {
+    pwdSaving.value = false
+  }
+}
+
 function logout() {
   localStorage.removeItem('nl2sql_token')
   localStorage.removeItem('nl2sql_user')
+  localStorage.removeItem('nl2sql_role')
   router.push({ name: 'login' })
 }
 
@@ -261,6 +374,9 @@ onMounted(async () => {
 .stream { display: flex; flex-direction: column; gap: 10px; }
 .pager { margin-top: 14px; display: flex; justify-content: flex-end; }
 .detail-meta { display: flex; align-items: center; gap: 10px; font-size: 13px;
-               color: #94a3b8; margin-bottom: 14px; }
+               color: #94a3b8; margin-bottom: 14px; flex-wrap: wrap; }
 .hist :deep(tbody tr) { cursor: pointer; }
+.histbar { display: flex; justify-content: space-between; align-items: center;
+           margin-bottom: 10px; }
+.hinthist { font-size: 12px; color: #64748b; }
 </style>

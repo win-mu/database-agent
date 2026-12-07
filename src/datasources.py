@@ -8,6 +8,7 @@
 3. 连接先测试再入库——坏连接进不来；仅支持 MySQL 协议（pymysql），收敛攻击面
 
 存储：与查询历史同一个 SQLite 文件（表 datasources），每次操作独立连接（跨线程安全）。
+账户隔离：owner 列记录创建者；list/get/delete 按属主过滤，admin 可见全部。
 """
 from __future__ import annotations
 
@@ -55,6 +56,11 @@ class DatasourceStore:
                     created_at TEXT NOT NULL
                 )
             """)
+            # 旧库迁移：属主列（旧行归 admin）
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(datasources)")}
+            if "owner" not in cols:
+                conn.execute(
+                    "ALTER TABLE datasources ADD COLUMN owner TEXT DEFAULT 'admin'")
 
     # ---------- 加解密 ----------
     @staticmethod
@@ -70,24 +76,32 @@ class DatasourceStore:
 
     # ---------- CRUD ----------
     def create(self, name: str, host: str, port: int, username: str,
-               password: str, dbname: str) -> int:
+               password: str, dbname: str, owner: str = "admin") -> int:
         with self._conn() as conn:
             cur = conn.execute(
                 "INSERT INTO datasources "
-                "(name, host, port, username, password_enc, dbname, created_at) "
-                "VALUES (?,?,?,?,?,?,?)",
+                "(name, host, port, username, password_enc, dbname, owner, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
                 (name, host, int(port), username, self.encrypt(password),
-                 dbname, datetime.now().isoformat(timespec="seconds")))
+                 dbname, owner, datetime.now().isoformat(timespec="seconds")))
             return cur.lastrowid
 
-    def list(self) -> List[dict]:
-        """列表：★密码永不回显（只给掩码占位，前端也不该拿到密文）"""
+    def list(self, owner: Optional[str] = None) -> List[dict]:
+        """列表：★密码永不回显（只给掩码占位，前端也不该拿到密文）。
+        owner 给定只返回该用户的；None（admin 语义）返回全部。"""
         with self._conn() as conn:
-            rows = conn.execute(
-                "SELECT id, name, host, port, username, dbname, "
-                "last_test_ok, last_test_msg, last_test_at, created_at "
-                "FROM datasources ORDER BY id DESC").fetchall()
-        cols = ["id", "name", "host", "port", "username", "dbname",
+            if owner is None:
+                rows = conn.execute(
+                    "SELECT id, name, host, port, username, dbname, owner, "
+                    "last_test_ok, last_test_msg, last_test_at, created_at "
+                    "FROM datasources ORDER BY id DESC").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, name, host, port, username, dbname, owner, "
+                    "last_test_ok, last_test_msg, last_test_at, created_at "
+                    "FROM datasources WHERE owner=? ORDER BY id DESC",
+                    (owner,)).fetchall()
+        cols = ["id", "name", "host", "port", "username", "dbname", "owner",
                 "last_test_ok", "last_test_msg", "last_test_at", "created_at"]
         items = []
         for r in rows:
@@ -96,18 +110,31 @@ class DatasourceStore:
             items.append(d)
         return items
 
-    def get(self, ds_id: int) -> Optional[dict]:
+    def get(self, ds_id: int, owner: Optional[str] = None) -> Optional[dict]:
+        """详情（含 password_enc，仅服务端内部用）；owner 给定则校验归属"""
         with self._conn() as conn:
-            cur = conn.execute("SELECT * FROM datasources WHERE id=?", (ds_id,))
+            if owner is None:
+                cur = conn.execute(
+                    "SELECT * FROM datasources WHERE id=?", (ds_id,))
+            else:
+                cur = conn.execute(
+                    "SELECT * FROM datasources WHERE id=? AND owner=?",
+                    (ds_id, owner))
             row = cur.fetchone()
             if row is None:
                 return None
             cols = [d[0] for d in cur.description]
         return dict(zip(cols, row))          # 含 password_enc，仅服务端内部用
 
-    def delete(self, ds_id: int) -> bool:
+    def delete(self, ds_id: int, owner: Optional[str] = None) -> bool:
         with self._conn() as conn:
-            cur = conn.execute("DELETE FROM datasources WHERE id=?", (ds_id,))
+            if owner is None:
+                cur = conn.execute(
+                    "DELETE FROM datasources WHERE id=?", (ds_id,))
+            else:
+                cur = conn.execute(
+                    "DELETE FROM datasources WHERE id=? AND owner=?",
+                    (ds_id, owner))
             return cur.rowcount > 0
 
     def record_test(self, ds_id: int, ok: bool, msg: str):

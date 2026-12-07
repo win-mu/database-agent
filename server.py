@@ -1,25 +1,43 @@
 """
-数据库Agent Web 服务：SSE 流式查询 + JWT 鉴权 + 查询历史
+数据库Agent Web 服务：SSE 流式查询 + JWT 鉴权 + 多账户 + 查询历史
 
 启动:  .venv\\Scripts\\python.exe server.py
 页面:  http://127.0.0.1:8000/           （已构建 SPA 时出 Vue 应用，否则出 demo 页）
-接口:  POST /api/auth/login             登录拿 JWT
+接口:  GET  /api/auth/challenge          注册挑战（签发含时间戳的 token，公开）
+       POST /api/auth/register          开放注册（蜜罐+挑战耗时+IP限流，pbkdf2 散列）
+       POST /api/auth/login             登录拿 JWT（含 role）
+       POST /api/auth/password          修改自己的密码
        POST /api/query                  SSE 事件流（需 Authorization）
-       GET  /api/history?page=1         查询历史列表（需鉴权）
-       GET  /api/history/{id}           历史详情含完整事件回放（需鉴权）
+       GET  /api/history?page=1         查询历史（按账户隔离；admin 可见全部含已删）
+       DELETE /api/history/{id}         删除单条（软删，admin 可见可恢复）
+       DELETE /api/history              清空"我的"历史（软删）
+       POST /api/history/{id}/restore   恢复已删记录（仅 admin）
        GET  /health                     探活（公开）
 
+注册防滥用（低成本三件套）：
+       1. 蜜罐字段 website 非空 → 静默 400（不告知机器人失败原因）
+       2. 挑战 token：GET challenge 签发，提交时要求 now-iat >= 8s（防脚本秒提）
+       3. 可信代理白名单取真实 IP + 内存滑动窗口限流：
+          单 IP 每天最多 2 次注册尝试、全站每天最多 10 次成功注册
+
 环境变量（均有默认值，开箱即跑）：
-       NL2SQL_USERNAME / NL2SQL_PASSWORD   登录账号（默认 admin/admin123）
+       NL2SQL_USERNAME / NL2SQL_PASSWORD   admin 账号（启动播种进 users 表）
        NL2SQL_SECRET                       JWT 密钥（生产必改）
-       HISTORY_DB                          历史库路径（默认 ./history.db）
+       HISTORY_DB                          历史/用户/数据源库路径（默认 ./history.db）
+       REGISTER_MIN_INTERVAL               最短注册耗时秒（默认 8）
+       REGISTER_IP_DAILY                   单 IP 每日注册尝试上限（默认 2）
+       REGISTER_DAILY_TOTAL                全站每日成功注册上限（默认 10）
+       REGISTER_CHALLENGE_TTL              挑战 token 有效期秒（默认 600）
+       TRUSTED_PROXIES                     额外可信代理 IP，逗号分隔
 """
 import json
 import logging
 import os
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -32,6 +50,7 @@ from pydantic import BaseModel, Field
 
 from src.store import HistoryStore
 from src.datasources import DatasourceStore, test_connection as ds_test_connection
+from src.users import UserStore
 
 load_dotenv()
 
@@ -49,6 +68,56 @@ AUTH_USERNAME = os.getenv("NL2SQL_USERNAME", "admin")
 AUTH_PASSWORD = os.getenv("NL2SQL_PASSWORD", "admin123")
 JWT_SECRET = os.getenv("NL2SQL_SECRET", "dev-secret-change-me-32bytes!!")
 JWT_EXPIRE_MIN = int(os.getenv("NL2SQL_JWT_EXPIRE_MIN", "720"))
+
+# ================= 真实客户端 IP（注册限流用） =================
+# 可信代理：Docker 默认网段 + 本机（nginx/vite 反代）+ TRUSTED_PROXIES 显式白名单
+_TRUSTED_NETS = [
+    ip_network("172.16.0.0/12"),    # Docker 容器网段
+    ip_network("127.0.0.0/8"),      # 本机 nginx/直连
+]
+for _p in filter(None, (x.strip() for x in
+                        os.getenv("TRUSTED_PROXIES", "").split(","))):
+    try:
+        _TRUSTED_NETS.append(ip_network(_p, strict=False))
+    except ValueError:
+        logger.warning("TRUSTED_PROXIES 忽略非法网段: %s", _p)
+
+
+def _is_trusted_proxy(host: str) -> bool:
+    try:
+        addr = ip_address(host)
+    except ValueError:
+        return False
+    return any(addr in net for net in _TRUSTED_NETS)
+
+
+def _client_ip(request: Request) -> str:
+    """真实客户端 IP（服务器经 nginx 反代，本地 vite/直连）。
+
+    防伪造要点（服务器与本地的核心差异）：
+    - 直连方不在可信代理白名单 → 一律忽略转发头，防外部伪造 XFF 换限流配额；
+    - 可信代理（Docker 网段/本机）→ 优先 X-Real-IP：nginx 用 $remote_addr
+      覆写，客户端改不了；XFF 退而取**最后一段**（$proxy_add_x_forwarded_for
+      是追加，末位才是反代看到的真实对端，取首位会被客户端预埋的假 IP 骗过）。
+    """
+    peer = request.client.host if request.client else ""
+    if peer and _is_trusted_proxy(peer):
+        real = request.headers.get("x-real-ip", "").strip()
+        if real:
+            try:
+                ip_address(real)
+                return real
+            except ValueError:
+                pass
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            last = xff.split(",")[-1].strip()   # ★ 取末位，不取首位
+            try:
+                ip_address(last)
+                return last
+            except ValueError:
+                pass
+    return peer or "unknown"
 
 
 def default_agent_factory():
@@ -119,10 +188,16 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             app.state.agent_error = str(e)
             logger.error("Agent 初始化失败(降级启动): %s", e)
         app.state.agent_lock = threading.Lock()
-        # 查询历史 + 数据源（同一 SQLite 文件，线程安全：每次操作独立连接）
+        # 用户 / 查询历史 / 数据源（同一 SQLite 文件，线程安全：每次操作独立连接）
         db_path = os.getenv("HISTORY_DB", str(ROOT / "history.db"))
+        app.state.users = UserStore(db_path)
+        seeded = app.state.users.seed_admin(AUTH_USERNAME, AUTH_PASSWORD)
+        if seeded:
+            logger.info("已播种 admin 账号: %s（口令来自 .env）", AUTH_USERNAME)
         app.state.history = HistoryStore(db_path)
         app.state.datasources = DatasourceStore(db_path)
+        # 注册限流状态（内存滑动窗口，重启清零）
+        app.state.reg_rate = {"ip": {}, "global": []}
         # 记录 .env 默认数据源配置——查询不指定数据源时回到它
         app.state.default_db_config = getattr(app.state.agent, "db_tool", None)
         if app.state.default_db_config is not None:
@@ -141,6 +216,16 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         username: str
         password: str
 
+    class RegisterReq(BaseModel):
+        username: str = Field(min_length=2, max_length=32)
+        password: str = Field(min_length=6, max_length=128)
+        website: str = Field(default="", max_length=200)       # 蜜罐：正常前端恒为空
+        challenge_token: str = Field(default="", max_length=2048)
+
+    class PasswordReq(BaseModel):
+        old_password: str = Field(min_length=1, max_length=128)
+        new_password: str = Field(min_length=6, max_length=128)
+
     class ConfirmReq(BaseModel):
         confirm_id: str
         approve: bool
@@ -154,15 +239,16 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         dbname: str = Field(min_length=1, max_length=128)
 
     # ================= JWT =================
-    def issue_token(username: str) -> str:
+    def issue_token(username: str, role: str = "user") -> str:
         payload = {
             "sub": username,
+            "role": role,
             "exp": datetime.utcnow() + timedelta(minutes=JWT_EXPIRE_MIN),
         }
         return pyjwt.encode(payload, JWT_SECRET, algorithm="HS256")
 
-    def current_user(request: Request) -> str:
-        """鉴权依赖：Bearer JWT → 用户名；失败 401"""
+    def current_auth(request: Request) -> dict:
+        """鉴权依赖：Bearer JWT → {username, role}；失败 401"""
         auth = request.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
             raise HTTPException(401, "未登录")
@@ -172,15 +258,121 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             raise HTTPException(401, "登录已过期")
         except Exception:
             raise HTTPException(401, "无效令牌")
-        return payload.get("sub", "")
+        return {"username": payload.get("sub", ""),
+                "role": payload.get("role", "user")}
+
+    def current_user(request: Request) -> str:
+        """只要用户名的兼容依赖（日志用）"""
+        return current_auth(request)["username"]
+
+    def require_admin(auth: dict = Depends(current_auth)) -> dict:
+        if auth.get("role") != "admin":
+            raise HTTPException(403, "需要管理员权限")
+        return auth
+
+    # ================= 注册防滥用（蜜罐 + 挑战耗时 + IP限流） =================
+    # 阈值可用环境变量覆盖；限流状态放 app.state（单进程内存，重启即清零）
+    REGISTER_MIN_INTERVAL = float(os.getenv("REGISTER_MIN_INTERVAL", "8"))
+    REGISTER_IP_DAILY = int(os.getenv("REGISTER_IP_DAILY", "2"))
+    REGISTER_DAILY_TOTAL = int(os.getenv("REGISTER_DAILY_TOTAL", "10"))
+    REGISTER_CHALLENGE_TTL = int(os.getenv("REGISTER_CHALLENGE_TTL", "600"))
+
+    def _rate_limit_register(ip: str):
+        """滑动窗口（24h）：单 IP 尝试 ≤ REGISTER_IP_DAILY；
+        全站成功注册 ≤ REGISTER_DAILY_TOTAL。超限 429。"""
+        now = time.time()
+        window = now - 86400
+        rl = app.state.reg_rate
+        # 清过期
+        rl["ip"][ip] = [t for t in rl["ip"].get(ip, []) if t > window]
+        rl["global"] = [t for t in rl["global"] if t > window]
+        if len(rl["ip"][ip]) >= REGISTER_IP_DAILY:
+            logger.warning("注册限流(IP): %s", ip)
+            raise HTTPException(429, "该网络今日注册次数已达上限，请明天再试")
+        if len(rl["global"]) >= REGISTER_DAILY_TOTAL:
+            logger.warning("注册限流(全站): 已达 %s/日", REGISTER_DAILY_TOTAL)
+            raise HTTPException(429, "今日注册总量已达上限，请明天再试")
+        rl["ip"][ip].append(now)       # 尝试即计数（含失败，防撞库耗尽配额）
+
+    def _consume_global_quota():
+        """注册成功后记入全站配额（成功才算"注册量"）"""
+        app.state.reg_rate["global"].append(time.time())
+
+    def _issue_challenge() -> dict:
+        """签发注册挑战：JWT 含 purpose/iat，提交时校验耗时与有效期"""
+        now = int(time.time())
+        token = pyjwt.encode(
+            {"purpose": "register", "iat": now, "exp": now + REGISTER_CHALLENGE_TTL},
+            JWT_SECRET, algorithm="HS256")
+        return {"token": token,
+                "min_interval": REGISTER_MIN_INTERVAL,
+                "ttl": REGISTER_CHALLENGE_TTL}
+
+    def _verify_challenge(token: str):
+        """校验挑战：伪造/过期 → 拒；提交过快（< min_interval）→ 拒"""
+        if not token:
+            raise HTTPException(400, "缺少注册挑战，请刷新页面重试")
+        try:
+            payload = pyjwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+        except pyjwt.ExpiredSignatureError:
+            raise HTTPException(400, "注册挑战已过期，请刷新页面重试")
+        except Exception:
+            raise HTTPException(400, "注册挑战无效，请刷新页面重试")
+        if payload.get("purpose") != "register":
+            raise HTTPException(400, "注册挑战无效")
+        elapsed = time.time() - float(payload.get("iat", 0))
+        if elapsed < REGISTER_MIN_INTERVAL:
+            raise HTTPException(400, "提交过快，请稍后再试")
 
     # ================= 路由 =================
+    @app.get("/api/auth/challenge")
+    def auth_challenge():
+        """注册挑战签发（公开）：前端进注册页时调一次，提交时带回 token"""
+        return _issue_challenge()
+
+    @app.post("/api/auth/register")
+    def register(req: RegisterReq, request: Request):
+        """开放注册：蜜罐 → 挑战耗时 → IP限流 → pbkdf2 落库"""
+        ip = _client_ip(request)
+
+        # 1) 蜜罐：正常用户表单里 website 恒为空；有值=脚本，静默拒绝
+        if req.website:
+            logger.warning("注册蜜罐命中: ip=%s user=%s", ip, req.username[:32])
+            raise HTTPException(400, "注册失败")
+
+        # 2) 挑战时间戳：防秒提脚本（伪造/过期/过快均拒）
+        _verify_challenge(req.challenge_token)
+
+        # 3+4) 真实 IP（可信代理白名单）+ 内存滑动窗口限流
+        _rate_limit_register(ip)
+
+        # 5) 业务：唯一性 + pbkdf2 散列
+        err = app.state.users.create(req.username, req.password)
+        if err:
+            raise HTTPException(400 if err != "用户名已存在" else 409, err)
+
+        _consume_global_quota()        # 成功才占全站 10/日 配额
+        logger.info("用户注册: %s ip=%s", req.username.strip(), ip)
+        return {"ok": True, "username": req.username.strip()}
+
     @app.post("/api/auth/login")
     def login(req: LoginReq):
-        if req.username != AUTH_USERNAME or req.password != AUTH_PASSWORD:
+        user = app.state.users.verify(req.username, req.password)
+        if user is None:
             raise HTTPException(401, "用户名或密码错误")
-        return {"access_token": issue_token(req.username),
-                "token_type": "bearer", "role": "admin"}
+        return {"access_token": issue_token(user["username"], user["role"]),
+                "token_type": "bearer", "role": user["role"],
+                "username": user["username"]}
+
+    @app.post("/api/auth/password")
+    def change_password(req: PasswordReq,
+                        auth: dict = Depends(current_auth)):
+        ok, msg = app.state.users.change_password(
+            auth["username"], req.old_password, req.new_password)
+        if not ok:
+            raise HTTPException(400, msg)
+        logger.info("改密成功: %s", auth["username"])
+        return {"ok": True, "message": msg}
 
     @app.get("/health")
     def health():
@@ -197,7 +389,7 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
 
     @app.post("/api/query")
     def query(req: QueryReq, request: Request,
-              user: str = Depends(current_user)):
+              auth: dict = Depends(current_auth)):
         agent = app.state.agent
         agent_error = getattr(app.state, "agent_error", None)
         lock: threading.Lock = app.state.agent_lock
@@ -205,6 +397,9 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         ds_store: DatasourceStore = app.state.datasources
         question = req.question.strip()
         ds_id = req.datasource_id
+        username = auth["username"]
+        # 非 admin 只能用自己名下的数据源；admin 可用全部
+        ds_owner = None if auth["role"] == "admin" else username
 
         def switch_datasource() -> Optional[str]:
             """在锁内切换数据源；返回 None=成功，否则返回错误信息。
@@ -215,9 +410,9 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
                 # 回到 .env 默认数据源
                 target_cfg = app.state.default_db_config
             else:
-                ds = ds_store.get(ds_id)
+                ds = ds_store.get(ds_id, owner=ds_owner)
                 if ds is None:
-                    return "数据源不存在"
+                    return "数据源不存在或无权访问"
                 try:
                     password = DatasourceStore.decrypt(ds["password_enc"])
                 except ValueError as e:
@@ -281,6 +476,7 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
                             sql=sql_ev.get("sql") if sql_ev else None,
                             row_count=res_ev.get("row_count") if res_ev else None,
                             events=events,
+                            username=username,
                         )
                         append_query_log(question, events)   # jsonl 轨迹日志
                     except Exception as e:
@@ -296,7 +492,7 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             },
         )
 
-    # ================= 数据源管理（多数据源 NL2SQL） =================
+    # ================= 数据源管理（多数据源 NL2SQL，按账户隔离） =================
     def _build_config_from_ds(ds: dict, password: str):
         """数据源记录 → DatabaseConfig（查询切换用）"""
         from src.config import DatabaseConfig
@@ -304,13 +500,17 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             host=ds["host"], port=int(ds["port"]), database=ds["dbname"],
             username=ds["username"], password=password)
 
+    def _ds_scope(auth: dict) -> Optional[str]:
+        """数据源查询范围：admin→None(全部)，普通用户→自己的用户名"""
+        return None if auth["role"] == "admin" else auth["username"]
+
     @app.get("/api/datasources")
-    def datasource_list(user: str = Depends(current_user)):
+    def datasource_list(auth: dict = Depends(current_auth)):
         # ★密码永不回显：列表只含掩码占位
-        return {"items": app.state.datasources.list()}
+        return {"items": app.state.datasources.list(owner=_ds_scope(auth))}
 
     @app.post("/api/datasources")
-    def datasource_create(req: DatasourceReq, user: str = Depends(current_user)):
+    def datasource_create(req: DatasourceReq, auth: dict = Depends(current_auth)):
         """添加数据源：先测试连通（连不上不入库），密码 Fernet 加密落库"""
         result = ds_test_connection(req.host, req.port, req.username,
                                     req.password, req.dbname)
@@ -318,18 +518,20 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             raise HTTPException(400, result["message"])
         ds_id = app.state.datasources.create(
             name=req.name, host=req.host, port=req.port,
-            username=req.username, password=req.password, dbname=req.dbname)
+            username=req.username, password=req.password, dbname=req.dbname,
+            owner=auth["username"])
         app.state.datasources.record_test(ds_id, True, result["message"])
         logger.info("数据源新增: %s@%s:%s/%s by %s",
-                    req.username, req.host, req.port, req.dbname, user)
+                    req.username, req.host, req.port, req.dbname,
+                    auth["username"])
         return {"id": ds_id, "ok": True, **result}
 
     @app.post("/api/datasources/{ds_id}/test")
-    def datasource_test(ds_id: int, user: str = Depends(current_user)):
-        """重新测试已有数据源连通性"""
-        ds = app.state.datasources.get(ds_id)
+    def datasource_test(ds_id: int, auth: dict = Depends(current_auth)):
+        """重新测试已有数据源连通性（只能测自己的，admin 可测全部）"""
+        ds = app.state.datasources.get(ds_id, owner=_ds_scope(auth))
         if ds is None:
-            raise HTTPException(404, "数据源不存在")
+            raise HTTPException(404, "数据源不存在或无权访问")
         try:
             password = DatasourceStore.decrypt(ds["password_enc"])
         except ValueError as e:
@@ -340,14 +542,14 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         return {"id": ds_id, **result}
 
     @app.delete("/api/datasources/{ds_id}")
-    def datasource_delete(ds_id: int, user: str = Depends(current_user)):
-        if not app.state.datasources.delete(ds_id):
-            raise HTTPException(404, "数据源不存在")
-        logger.info("数据源删除: id=%s by %s", ds_id, user)
+    def datasource_delete(ds_id: int, auth: dict = Depends(current_auth)):
+        if not app.state.datasources.delete(ds_id, owner=_ds_scope(auth)):
+            raise HTTPException(404, "数据源不存在或无权访问")
+        logger.info("数据源删除: id=%s by %s", ds_id, auth["username"])
         return {"ok": True}
 
     @app.post("/api/confirm")
-    def confirm(req: ConfirmReq, user: str = Depends(current_user)):
+    def confirm(req: ConfirmReq, auth: dict = Depends(current_auth)):
         """人工确认闸门：前端拿 sql_preview 里的 confirm_id 来批准/取消执行。
         SSE 是单向的——确认走独立 HTTP 通道，置位 Event 唤醒等待中的生成器。"""
         agent = app.state.agent
@@ -356,24 +558,58 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         if not agent.confirm(req.confirm_id, req.approve):
             raise HTTPException(404, "确认令牌不存在或已过期")
         logger.info("确认回执: id=%s approve=%s by %s",
-                    req.confirm_id, req.approve, user)
+                    req.confirm_id, req.approve, auth["username"])
         return {"ok": True, "approved": req.approve}
 
+    # ================= 查询历史（账户隔离 + 软删除 + admin 恢复） =================
     @app.get("/api/history")
     def history_list(page: int = 1, page_size: int = 10,
-                     user: str = Depends(current_user)):
+                     auth: dict = Depends(current_auth)):
         page = max(1, page)
         page_size = min(max(1, page_size), 50)
-        items, total = app.state.history.list(page, page_size)
+        is_admin = auth["role"] == "admin"
+        items, total = app.state.history.list(
+            page, page_size,
+            username=None if is_admin else auth["username"],
+            include_deleted=is_admin)      # admin 可见含已删（用户删了admin仍能看见）
         return {"items": items, "total": total,
-                "page": page, "page_size": page_size}
+                "page": page, "page_size": page_size,
+                "role": auth["role"]}
 
     @app.get("/api/history/{hid}")
-    def history_get(hid: int, user: str = Depends(current_user)):
-        detail = app.state.history.get(hid)
+    def history_get(hid: int, auth: dict = Depends(current_auth)):
+        is_admin = auth["role"] == "admin"
+        detail = app.state.history.get(
+            hid,
+            username=None if is_admin else auth["username"],
+            include_deleted=is_admin)
         if detail is None:
             raise HTTPException(404, "记录不存在")
         return detail
+
+    @app.delete("/api/history/{hid}")
+    def history_delete(hid: int, auth: dict = Depends(current_auth)):
+        """软删除单条：普通用户只能删自己的；admin 删任意"""
+        scope = None if auth["role"] == "admin" else auth["username"]
+        if not app.state.history.delete(hid, username=scope):
+            raise HTTPException(404, "记录不存在或无权删除")
+        logger.info("历史删除(软): id=%s by %s", hid, auth["username"])
+        return {"ok": True}
+
+    @app.delete("/api/history")
+    def history_clear(auth: dict = Depends(current_auth)):
+        """清空"我的"历史（软删，admin 仍可见并可恢复）"""
+        n = app.state.history.clear(auth["username"])
+        logger.info("历史清空(软): user=%s 条数=%s", auth["username"], n)
+        return {"ok": True, "cleared": n}
+
+    @app.post("/api/history/{hid}/restore")
+    def history_restore(hid: int, admin: dict = Depends(require_admin)):
+        """恢复被删记录（仅 admin）"""
+        if not app.state.history.restore(hid):
+            raise HTTPException(404, "记录不存在")
+        logger.info("历史恢复: id=%s by %s", hid, admin["username"])
+        return {"ok": True}
 
     # ================= 静态资源（已构建的 Vue SPA） =================
     if HAS_SPA:
