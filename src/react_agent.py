@@ -19,7 +19,6 @@ from .tools import DatabaseQueryTool, SQLGeneratorTool, format_query_result, val
 from .config import DatabaseConfig
 from .sql_review import sql_to_nl, is_complex_sql, validate_against_schema
 
-
 DATABASE_AGENT_PROMPT = """你是一个专业的数据库查询助手。你可以理解用户的自然语言查询，将其转换为SQL语句，从MySQL数据库中获取数据并格式化输出。
 
 ## 可用工具
@@ -50,9 +49,9 @@ Action: 你决定采取的行动，必须是以下格式之一：
 """
 
 # ---------- SSE 事件协议常量 ----------
-OBS_TRUNCATE = 500          # 观察文本推给前端时的截断长度（全文进历史）
-TOOL_INPUT_TRUNCATE = 500   # 工具入参截断
-RESULT_ROWS_LIMIT = 50      # 结果事件最多携带的行数（完整结果由历史接口查）
+OBS_TRUNCATE = 500  # 观察文本推给前端时的截断长度（全文进历史）
+TOOL_INPUT_TRUNCATE = 500  # 工具入参截断
+RESULT_ROWS_LIMIT = 50  # 结果事件最多携带的行数（完整结果由历史接口查）
 
 
 def _json_cell(v: Any):
@@ -70,13 +69,13 @@ class DatabaseAgent(ReActAgent):
     """数据库查询Agent"""
 
     def __init__(
-        self,
-        name: str,
-        llm: HelloAgentsLLM,
-        db_config: DatabaseConfig,
-        system_prompt: Optional[str] = None,
-        config: Optional[Config] = None,
-        max_steps: int = 8
+            self,
+            name: str,  # 智能体名称
+            llm: HelloAgentsLLM,  # 大语言模型实例
+            db_config: DatabaseConfig,  # 数据库配置信息
+            system_prompt: Optional[str] = None,  # 可选的系统提示
+            config: Optional[Config] = None,  # 可选的配置对象
+            max_steps: int = 8  # 最大执行步数，默认为8
     ):
         # 先创建工具注册表并传入父类，避免父类与子类各持一份
         tool_registry = ToolRegistry()
@@ -89,31 +88,36 @@ class DatabaseAgent(ReActAgent):
             max_steps=max_steps,
         )
 
-        self.db_config = db_config
-        self.current_history: List[str] = []
-        self.prompt_template = DATABASE_AGENT_PROMPT
+        self.db_config = db_config  # 存储数据库配置
+        self.current_history: List[str] = []  # 当前对话历史记录列表
+        self.prompt_template = DATABASE_AGENT_PROMPT  # 设置提示模板
 
+        # 初始化数据库查询工具和SQL生成工具
         self.db_tool = DatabaseQueryTool(db_config)
         self.sql_generator = SQLGeneratorTool(llm)
 
+        # 注册三个工具函数到工具注册表
         self.tool_registry.register_function(
-            "GetSchema",
-            "获取数据库表结构信息，包括所有表名和字段定义。",
-            self._get_schema
+            "GetSchema",  # 工具名称：获取数据库表结构
+            "获取数据库表结构信息，包括所有表名和字段定义。",  # 工具描述
+            self._get_schema  # 工具实现方法
         )
         self.tool_registry.register_function(
-            "GenerateSQL",
-            "将自然语言查询转换为MySQL SQL语句。",
-            self._generate_sql
+            "GenerateSQL",  # 工具名称：生成SQL语句
+            "将自然语言查询转换为MySQL SQL语句。",  # 工具描述
+            self._generate_sql  # 工具实现方法
         )
         self.tool_registry.register_function(
-            "ExecuteQuery",
-            "执行SQL查询并返回结果。",
-            self._execute_query
+            "ExecuteQuery",  # 工具名称：执行查询
+            "执行SQL查询并返回结果。",  # 工具描述
+            self._execute_query  # 工具实现方法
         )
 
-        self.schema_cache = None
-        self.schema_map: Optional[dict] = None    # {表:{字段}} 结构化Schema（一致性校验用）
+
+
+        # 初始化缓存和映射变量
+        self.schema_cache = None  # 数据库模式缓存
+        self.schema_map: Optional[dict] = None  # {表:{字段}} 结构化Schema（一致性校验用）
         # 工具执行痕迹：供 run_stream 提取结构化事件（sql/result）
         self._last_sql: Optional[str] = None
         self._last_result: Optional[dict] = None
@@ -128,7 +132,7 @@ class DatabaseAgent(ReActAgent):
         """获取数据库表结构信息，包括所有表名和字段定义"""
         schema_info = self.db_tool.get_schema_info()
         self.schema_cache = schema_info
-        self.schema_map = self.db_tool.get_schema_map()   # 同步刷新结构化映射
+        self.schema_map = self.db_tool.get_schema_map()  # 同步刷新结构化映射
         return schema_info
 
     def _generate_sql(self, input_text: str) -> str:
@@ -197,7 +201,7 @@ class DatabaseAgent(ReActAgent):
         """外部（/api/confirm）置位确认结果；线程安全：Event 本身线程安全"""
         ev = self._confirm_events.get(confirm_id)
         if ev is None:
-            return False                      # 令牌不存在/已过期
+            return False  # 令牌不存在/已过期
         self._confirm_results[confirm_id] = bool(approve)
         ev.set()
         return True
@@ -206,7 +210,7 @@ class DatabaseAgent(ReActAgent):
         """等待用户决定；超时返回 False（安全默认=取消，绝不默认执行）"""
         try:
             if not ev.wait(timeout=timeout):
-                return False                   # 超时
+                return False  # 超时
             return self._confirm_results.get(cid, False)
         finally:
             self._confirm_events.pop(cid, None)
@@ -333,9 +337,9 @@ class DatabaseAgent(ReActAgent):
                 # ---- 人工确认闸门（GenerateSQL 之后、执行之前） ----
                 if tool_name == "GenerateSQL" and self._last_sql and mode != "off":
                     need = (mode == "always") or (
-                        mode == "complex_only" and is_complex_sql(self._last_sql))
+                            mode == "complex_only" and is_complex_sql(self._last_sql))
                     if need:
-                        cid, ev = self._register_confirm()   # ⚠️ 先注册再yield
+                        cid, ev = self._register_confirm()  # ⚠️ 先注册再yield
                         nl = sql_to_nl(self._last_sql) or self._last_sql
                         yield {"type": "sql_preview",
                                "confirm_id": cid,

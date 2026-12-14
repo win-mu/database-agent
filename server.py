@@ -611,6 +611,81 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         logger.info("历史恢复: id=%s by %s", hid, admin["username"])
         return {"ok": True}
 
+    # ================= 一键建库（贴文本 → LLM提案 → 确认建库） =================
+    class ProposeReq(BaseModel):
+        content: str = Field(min_length=10, max_length=20000)
+
+    class ApplyReq(BaseModel):
+        content: str = Field(min_length=10, max_length=20000)
+        proposal: dict                       # 前端确认过的提案原样回传
+
+    @app.post("/api/schema/propose")
+    def schema_propose(req: ProposeReq, auth: dict = Depends(current_auth)):
+        """LLM 从文本生成表结构提案（只算不落库，供前端预览）"""
+        agent = app.state.agent
+        if agent is None or not hasattr(agent, "llm"):
+            raise HTTPException(400, f"Agent未初始化: "
+                           f"{getattr(app.state, 'agent_error', '')}")
+        from src.schema_gen import propose_schema
+        try:
+            proposal = propose_schema(agent.llm, req.content)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except Exception as e:
+            logger.exception("schema提案失败")
+            raise HTTPException(500, f"提案生成失败: {str(e)[:150]}")
+        return {"proposal": proposal}
+
+    @app.post("/api/schema/apply")
+    def schema_apply(req: ApplyReq, auth: dict = Depends(current_auth)):
+        """确认后建库：白名单DDL+参数化INSERT → 注册为该用户数据源"""
+        from src.schema_gen import validate_proposal, build_ddl, make_db_name
+        import pymysql
+
+        ok, msg, clean = validate_proposal(req.proposal)
+        if not ok:
+            raise HTTPException(400, f"提案非法: {msg}")
+
+        db_name = make_db_name(auth["username"])
+        cfg = app.state.default_db_config
+        if cfg is None:
+            from src.config import DatabaseConfig
+            cfg = DatabaseConfig()
+
+        conn = None
+        try:
+            conn = pymysql.connect(
+                host=cfg.host, port=int(cfg.port), user=cfg.username,
+                password=cfg.password, charset="utf8mb4",
+                connect_timeout=5, read_timeout=30)
+            with conn.cursor() as cur:
+                for sql, params in build_ddl(db_name, clean):
+                    cur.execute(sql, params)
+            conn.commit()
+        except Exception as e:
+            logger.exception("建库失败")
+            raise HTTPException(500, f"建库失败: {str(e)[:200]}")
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        # 注册为用户数据源（密码=同一MySQL账号，Fernet加密落库）
+        tables_n = len(clean["tables"])
+        rows_n = sum(len(t["rows"]) for t in clean["tables"])
+        ds_id = app.state.datasources.create(
+            name=f"AI建库·{db_name[-14:]}", host=cfg.host, port=int(cfg.port),
+            username=cfg.username, password=cfg.password, dbname=db_name,
+            owner=auth["username"])
+        app.state.datasources.record_test(
+            ds_id, True, f"AI建库成功，{tables_n} 张表 / {rows_n} 行")
+        logger.info("AI建库: %s by %s（%s表/%s行）",
+                    db_name, auth["username"], tables_n, rows_n)
+        return {"ok": True, "datasource_id": ds_id, "dbname": db_name,
+                "tables": tables_n, "rows": rows_n}
+
     # ================= 静态资源（已构建的 Vue SPA） =================
     if HAS_SPA:
         app.mount("/assets", StaticFiles(directory=str(DIST / "assets")),

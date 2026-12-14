@@ -45,12 +45,7 @@
         📊 查询结果 · 共 {{ ev.row_count }} 行
         <span v-if="ev.truncated">（仅展示前50行）</span>
       </div>
-      <table>
-        <tr><th v-for="c in ev.columns" :key="c">{{ c }}</th></tr>
-        <tr v-for="(row, i) in ev.rows" :key="i">
-          <td v-for="(cell, j) in row" :key="j">{{ cell }}</td>
-        </tr>
-      </table>
+      <ResultChart :columns="ev.columns" :rows="ev.rows" />
     </template>
 
     <template v-else-if="ev.type === 'finish'">
@@ -66,6 +61,8 @@
 </template>
 
 <script setup>
+import ResultChart from './ResultChart.vue'
+
 defineProps({
   ev: { type: Object, required: true },
   // 历史回放时不显示确认按钮（令牌已失效）

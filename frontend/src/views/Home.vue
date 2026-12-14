@@ -2,12 +2,12 @@
   <div class="home">
     <!-- 顶栏 -->
     <header class="topbar">
-      <span class="brand">🤖 NL2SQL 流式查询</span>
+      <span class="brand">🤖 NL2SQL</span>
       <nav class="tabs">
-        <span :class="{ on: tab === 'query' }" @click="tab = 'query'">查询</span>
+        <span :class="{ on: tab === 'query' }" @click="tab = 'query'">对话</span>
+        <span :class="{ on: tab === 'ingest' }" @click="switchIngest">建库</span>
         <span :class="{ on: tab === 'history' }" @click="switchHistory">历史</span>
-        <span :class="{ on: tab === 'datasources' }"
-              @click="switchDatasources">数据源</span>
+        <span :class="{ on: tab === 'datasources' }" @click="switchDatasources">数据源</span>
       </nav>
       <span class="user">
         {{ username }}
@@ -17,43 +17,67 @@
       </span>
     </header>
 
-    <!-- ===== 查询页 ===== -->
-    <main v-if="tab === 'query'" class="body">
-      <div class="dsbar">
-        <span class="dslabel">数据源：</span>
-        <el-select v-model="datasourceId" placeholder="默认数据源（.env 配置的库）"
-                   clearable style="width: 300px" @focus="loadDatasources">
-          <el-option v-for="d in dsOptions" :key="d.id"
-                     :label="`${d.name}（${d.host}/${d.dbname}）`"
-                     :value="d.id" />
-        </el-select>
-        <span class="dshint">切换后自动重新读取该库的表结构</span>
+    <!-- ===== 对话页（ChatGPT 式） ===== -->
+    <main v-if="tab === 'query'" class="chat">
+      <div class="chat-stream" ref="streamEl">
+        <el-empty v-if="!messages.length && !running"
+                  description="用中文提问，如：查询工资大于5000的员工" />
+
+        <div v-for="(m, mi) in messages" :key="mi" class="turn">
+          <!-- 用户气泡 -->
+          <div class="bubble-user">
+            {{ m.question }}
+            <span class="bubble-meta" v-if="m.dsName"> · {{ m.dsName }}</span>
+          </div>
+          <!-- AI 回复：推理折叠 + 关键产出 -->
+          <div class="bubble-ai">
+            <ChatMessage :events="m.events" @confirm="doConfirm" />
+          </div>
+        </div>
+
+        <!-- 正在进行的一轮（占位，事件流实时填入） -->
+        <div v-if="running && pending" class="turn">
+          <div class="bubble-user">{{ pending.question }}</div>
+          <div class="bubble-ai">
+            <ChatMessage :events="pending.events" @confirm="doConfirm" />
+          </div>
+        </div>
+
+        <div class="agentstate" v-if="!agentReady && agentReady !== null">
+          ⚠️ Agent 未就绪：{{ agentError || '请检查 .env 配置' }}
+        </div>
       </div>
 
-      <div class="inputrow">
-        <el-input v-model="question" type="textarea" :rows="2"
-                  placeholder="输入查询，如：查询工资大于5000的员工"
-                  @keydown.enter.exact.prevent="run" />
-        <el-button type="primary" :loading="running" class="qbtn" @click="run">
-          {{ running ? '查询中…' : '查 询' }}
-        </el-button>
+      <!-- 底部输入区 -->
+      <div class="composer">
+        <div class="composer-bar">
+          <el-select v-model="datasourceId" placeholder="默认数据源" clearable
+                     style="width: 240px" size="small" @focus="loadDatasources">
+            <el-option v-for="d in dsOptions" :key="d.id"
+                       :label="`${d.name}（${d.host}/${d.dbname}）`" :value="d.id" />
+          </el-select>
+          <span class="dshint">切换后自动重读该库表结构</span>
+        </div>
+        <div class="composer-input">
+          <el-input v-model="question" type="textarea" :rows="2"
+                    placeholder="输入问题，Enter 发送 · Shift+Enter 换行"
+                    @keydown.enter.exact.prevent="run" />
+          <el-button type="primary" :loading="running" class="send"
+                    @click="run">{{ running ? '思考中' : '发送' }}</el-button>
+        </div>
       </div>
-      <div class="agentstate" v-if="!agentReady && agentReady !== null">
-        ⚠️ Agent 未就绪：{{ agentError || '请检查 .env 配置' }}
-      </div>
-      <div class="stream">
-        <EventCard v-for="(ev, i) in events" :key="i" :ev="ev"
-                   @confirm="doConfirm" />
-        <el-empty v-if="!events.length && !running"
-                  description="输入问题开始查询，推理过程将实时展示" />
-      </div>
+    </main>
+
+    <!-- ===== 建库页 ===== -->
+    <main v-else-if="tab === 'ingest'" class="body">
+      <CreateDb @created="onDbCreated" />
     </main>
 
     <!-- ===== 历史页 ===== -->
     <main v-else-if="tab === 'history'" class="body">
       <div class="histbar">
         <span class="hinthist" v-if="role === 'admin'">
-          管理员视图：可见全部账户（含已删除），点行回放，可恢复
+          管理员视图：可见全部账户（含已删除），可恢复
         </span>
         <span class="hinthist" v-else>仅显示你自己的查询历史</span>
         <el-popconfirm title="清空你的全部历史？（管理员仍可看见并恢复）"
@@ -119,11 +143,9 @@
         <span v-if="detail.username">· {{ detail.username }}</span>
         <span v-if="detail.steps">· {{ detail.steps }} 步</span>
         <span v-if="detail.elapsed_ms">· {{ (detail.elapsed_ms / 1000).toFixed(1) }}s</span>
-        <span v-if="detail.row_count != null">· {{ detail.row_count }} 行</span>
       </div>
       <div class="stream">
-        <EventCard v-for="(ev, i) in detail.events || []" :key="i" :ev="ev"
-                   :replay="true" />
+        <ChatMessage :events="detail.events || []" :replay="true" />
       </div>
     </el-drawer>
 
@@ -154,32 +176,38 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { nextTick, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import api from '../api'
-import EventCard from '../components/EventCard.vue'
+import ChatMessage from '../components/ChatMessage.vue'
 import Datasources from '../components/Datasources.vue'
+import CreateDb from '../components/CreateDb.vue'
 
 const router = useRouter()
 const username = localStorage.getItem('nl2sql_user') || 'admin'
 const role = localStorage.getItem('nl2sql_role') || 'user'
 
 const tab = ref('query')
-const question = ref('查询工资大于5000的员工')
-const datasourceId = ref(null)      // null = 默认数据源(.env)
+const question = ref('')
+const datasourceId = ref(null)
 const dsOptions = ref([])
 const running = ref(false)
-const events = ref([])
+const messages = ref([])          // 已完成的轮次
+const pending = ref(null)         // 进行中的轮次 {question, dsName, events}
 const agentReady = ref(null)
 const agentError = ref('')
+const streamEl = ref(null)
 
-// ---- 查询 ----
+// ---- 查询（对话流） ----
 async function run() {
   const q = question.value.trim()
   if (!q || running.value) return
-  events.value = []
+  question.value = ''
+  const ds = dsOptions.value.find((d) => d.id === datasourceId.value)
+  pending.value = { question: q, dsName: ds ? ds.name : '', events: [] }
   running.value = true
+  scrollToBottom()
   try {
     const resp = await fetch('/api/query', {
       method: 'POST',
@@ -187,10 +215,7 @@ async function run() {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${localStorage.getItem('nl2sql_token')}`,
       },
-      body: JSON.stringify({
-        question: q,
-        datasource_id: datasourceId.value || null,   // ★ 带上数据源
-      }),
+      body: JSON.stringify({ question: q, datasource_id: datasourceId.value || null }),
     })
     if (resp.status === 401) {
       localStorage.removeItem('nl2sql_token')
@@ -217,14 +242,28 @@ async function run() {
         for (const line of chunk.split('\n')) {
           if (line.startsWith('data: ')) dataLine = line.slice(6)
         }
-        if (dataLine) events.value.push(JSON.parse(dataLine))
+        if (dataLine) {
+          pending.value.events.push(JSON.parse(dataLine))
+          scrollToBottom()
+        }
       }
     }
+    // 本轮结束 → 归档
+    if (pending.value) messages.value.push(pending.value)
   } catch (e) {
     ElMessage.error('连接异常: ' + e.message)
+    if (pending.value?.events?.length) messages.value.push(pending.value)
   } finally {
+    pending.value = null
     running.value = false
   }
+}
+
+function scrollToBottom() {
+  nextTick(() => {
+    const el = streamEl.value
+    if (el) el.scrollTop = el.scrollHeight
+  })
 }
 
 // ---- 确认闸门 ----
@@ -241,6 +280,15 @@ async function loadDatasources() {
     const { data } = await api.get('/datasources')
     dsOptions.value = data.items
   } catch { /* 拦截器已提示 */ }
+}
+
+// ---- 建库 ----
+function switchIngest() { tab.value = 'ingest' }
+function onDbCreated(dsId) {
+  datasourceId.value = dsId
+  loadDatasources()
+  tab.value = 'query'
+  ElMessage.success('已切换到新库，直接提问吧')
 }
 
 // ---- 历史 ----
@@ -266,7 +314,7 @@ async function loadHistory() {
 
 function switchHistory() {
   tab.value = 'history'
-  loadHistory()          // 每次进入都刷新（删除/恢复后回来也是最新的）
+  loadHistory()
 }
 
 function switchDatasources() {
@@ -355,28 +403,69 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.home { height: 100vh; display: flex; flex-direction: column; }
+.home { height: 100vh; display: flex; flex-direction: column;
+        background: #0b1220; }
+
+/* ---- 顶栏 ---- */
 .topbar { display: flex; align-items: center; justify-content: space-between;
-          padding: 0 20px; height: 52px; background: #1e293b; flex-shrink: 0; }
-.brand { font-weight: 700; font-size: 16px; }
-.tabs { display: flex; gap: 20px; font-size: 15px; }
-.tabs span { cursor: pointer; color: #94a3b8; padding: 6px 4px; border-bottom: 2px solid transparent; }
-.tabs span.on { color: #38bdf8; border-bottom-color: #38bdf8; font-weight: 600; }
+          padding: 0 20px; height: 50px; background: #111827;
+          border-bottom: 1px solid #1f2937; flex-shrink: 0; }
+.brand { font-weight: 700; font-size: 15px; color: #e2e8f0; }
+.tabs { display: flex; gap: 6px; font-size: 14px; }
+.tabs span { cursor: pointer; color: #94a3b8; padding: 6px 14px;
+             border-radius: 8px; }
+.tabs span:hover { background: #1f2937; color: #e2e8f0; }
+.tabs span.on { background: #0ea5e922; color: #38bdf8; font-weight: 600; }
 .user { font-size: 13px; color: #cbd5e1; display: flex; align-items: center; gap: 8px; }
-.body { flex: 1; overflow-y: auto; padding: 18px 24px; max-width: 960px; width: 100%; margin: 0 auto; }
-.dsbar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
-.dslabel { font-size: 13px; color: #94a3b8; }
-.dshint { font-size: 12px; color: #64748b; }
-.inputrow { display: flex; gap: 10px; margin-bottom: 12px; }
-.qbtn { width: 100px; height: 56px; font-size: 15px; }
+
+/* ---- 对话流 ---- */
+.chat { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.chat-stream {
+  flex: 1; overflow-y: auto; padding: 24px 0 12px;
+  max-width: 860px; width: 100%; margin: 0 auto;
+}
+.turn { margin-bottom: 20px; display: flex; flex-direction: column; gap: 10px; }
+.bubble-user {
+  align-self: flex-end; max-width: 78%;
+  background: #1d4ed8; color: #f1f5f9;
+  padding: 10px 16px; border-radius: 16px 16px 4px 16px;
+  font-size: 14px; line-height: 1.6; white-space: pre-wrap;
+}
+.bubble-meta { opacity: .65; font-size: 12px; }
+.bubble-ai {
+  align-self: flex-start; max-width: 96%;
+  background: #111827; border: 1px solid #1f2937;
+  padding: 12px 14px; border-radius: 16px 16px 16px 4px;
+}
 .agentstate { background: #7f1d1d; color: #fca5a5; padding: 8px 14px;
-              border-radius: 8px; font-size: 13px; margin-bottom: 12px; }
-.stream { display: flex; flex-direction: column; gap: 10px; }
+              border-radius: 8px; font-size: 13px; }
+
+/* ---- 输入区 ---- */
+.composer {
+  flex-shrink: 0; padding: 10px 20px 16px;
+  max-width: 860px; width: 100%; margin: 0 auto;
+  background: #0b1220;
+}
+.composer-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.dshint { font-size: 12px; color: #64748b; }
+.composer-input { display: flex; gap: 10px; align-items: flex-end; }
+.composer-input :deep(textarea) { background: #111827; }
+.send { width: 88px; height: 54px; font-size: 15px; }
+
+/* ---- 其它页 ---- */
+.body { flex: 1; overflow-y: auto; padding: 18px 24px;
+        max-width: 960px; width: 100%; margin: 0 auto; }
+.histbar { display: flex; justify-content: space-between; align-items: center;
+           margin-bottom: 10px; }
+.hinthist { font-size: 12px; color: #64748b; }
 .pager { margin-top: 14px; display: flex; justify-content: flex-end; }
 .detail-meta { display: flex; align-items: center; gap: 10px; font-size: 13px;
                color: #94a3b8; margin-bottom: 14px; flex-wrap: wrap; }
 .hist :deep(tbody tr) { cursor: pointer; }
-.histbar { display: flex; justify-content: space-between; align-items: center;
-           margin-bottom: 10px; }
-.hinthist { font-size: 12px; color: #64748b; }
+.stream { display: flex; flex-direction: column; gap: 10px; }
+
+/* 滚动条 */
+.chat-stream::-webkit-scrollbar, .body::-webkit-scrollbar { width: 6px; }
+.chat-stream::-webkit-scrollbar-thumb, .body::-webkit-scrollbar-thumb {
+  background: #334155; border-radius: 3px; }
 </style>
