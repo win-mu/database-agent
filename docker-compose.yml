@@ -30,6 +30,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 30
+    restart: unless-stopped        # 重启后自启（缺这个会像 12-14 一样挂了不起来）
 
   redis:
     image: redis:7-alpine
@@ -44,6 +45,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    restart: unless-stopped        # 重启后自启
 
   backend:
     build: .

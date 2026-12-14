@@ -23,4 +23,5 @@ shixi/
 
 # 前端
 frontend/node_modules/
-frontend/dist/
+# dist 入库：服务器不再跑 npm 构建（2G 内存会 OOM），直接 COPY dist 打镜像
+# frontend/dist/
