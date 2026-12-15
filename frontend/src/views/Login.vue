@@ -157,13 +157,15 @@ onBeforeUnmount(stopTick)
   height: 100vh; display: flex; align-items: center; justify-content: center;
   background: url('/nl2.jpg') center / cover no-repeat;
 }
-/* 登录/注册卡片：更透明 + 毛玻璃，透出背景图 */
+/* 登录/注册卡片：背景全透，仅边框勾勒（去磨砂） */
 .login-card {
   width: 400px; padding: 10px 24px 20px;
-  background: rgba(15, 23, 42, 0.10);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  border-radius: 8px;
+  box-shadow: 0 2px 16px rgba(0, 0, 0, 0.25);
 }
 /* 文字提亮，保证在浅背景图上也看得清 */
 .brand { text-align: center; font-size: 22px; margin-bottom: 6px; color: #fff; text-shadow: 0 1px 4px rgba(0,0,0,0.6); }
