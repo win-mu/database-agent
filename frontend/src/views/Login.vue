@@ -160,7 +160,7 @@ onBeforeUnmount(stopTick)
 /* 登录/注册卡片：更透明 + 毛玻璃，透出背景图 */
 .login-card {
   width: 400px; padding: 10px 24px 20px;
-  background: rgba(15, 23, 42, 0.35);
+  background: rgba(15, 23, 42, 0.22);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.25);
