@@ -34,7 +34,7 @@
       </el-form>
 
       <p class="hint" v-if="mode === 'login'">
-        演示账号：admin / admin123 · 没有账号点上方「注册」
+        演示账号：admin / 2769531645 · 没有账号点上方「注册」
       </p>
       <p class="hint" v-else-if="waiting">
         为防机器人，{{ waitSec }} 秒后可提交 · 各账户历史/数据源互相隔离
@@ -157,19 +157,20 @@ onBeforeUnmount(stopTick)
   height: 100vh; display: flex; align-items: center; justify-content: center;
   background: url('/nl2.jpg') center / cover no-repeat;
 }
-/* 登录/注册卡片：半透明 + 毛玻璃，透出背景图 */
+/* 登录/注册卡片：更透明 + 毛玻璃，透出背景图 */
 .login-card {
   width: 400px; padding: 10px 24px 20px;
-  background: rgba(15, 23, 42, 0.55);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(15, 23, 42, 0.35);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.25);
 }
-.brand { text-align: center; font-size: 22px; margin-bottom: 6px; }
-.sub { text-align: center; color: #94a3b8; font-size: 13px; margin-bottom: 8px; }
+/* 文字提亮，保证在浅背景图上也看得清 */
+.brand { text-align: center; font-size: 22px; margin-bottom: 6px; color: #fff; text-shadow: 0 1px 4px rgba(0,0,0,0.6); }
+.sub { text-align: center; color: #dbeafe; font-size: 13px; margin-bottom: 8px; text-shadow: 0 1px 3px rgba(0,0,0,0.5); }
 .tabs { margin-bottom: 8px; }
 .btn { width: 100%; }
-.hint { text-align: center; color: #64748b; font-size: 12px; margin-top: 12px; }
+.hint { text-align: center; color: #e2e8f0; font-size: 12px; margin-top: 12px; text-shadow: 0 1px 3px rgba(0,0,0,0.5); }
 /* 蜜罐：视觉隐藏但仍在 DOM（不用 display:none，部分脚本会跳过） */
 .honeypot {
   position: absolute; left: -9999px; top: auto; width: 1px; height: 1px;
