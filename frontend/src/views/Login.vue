@@ -155,9 +155,16 @@ onBeforeUnmount(stopTick)
 <style scoped>
 .login-page {
   height: 100vh; display: flex; align-items: center; justify-content: center;
-  background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+  background: url('/nl2.jpg') center / cover no-repeat;
 }
-.login-card { width: 400px; padding: 10px 24px 20px; }
+/* 登录/注册卡片：半透明 + 毛玻璃，透出背景图 */
+.login-card {
+  width: 400px; padding: 10px 24px 20px;
+  background: rgba(15, 23, 42, 0.55);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
 .brand { text-align: center; font-size: 22px; margin-bottom: 6px; }
 .sub { text-align: center; color: #94a3b8; font-size: 13px; margin-bottom: 8px; }
 .tabs { margin-bottom: 8px; }
