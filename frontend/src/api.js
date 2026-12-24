@@ -1,5 +1,5 @@
 import axios from 'axios'
-import router from './router'
+import router, { goPortalLogin } from './router'
 import { ElMessage } from 'element-plus'
 
 const api = axios.create({ baseURL: '/api', timeout: 15000 })
@@ -21,7 +21,10 @@ api.interceptors.response.use(
     const isAuthPageReq = url.includes('/auth/login') || url.includes('/auth/register')
     if (status === 401 && !isAuthPageReq) {
       localStorage.removeItem('nl2sql_token')
-      router.push({ name: 'login' })
+      localStorage.removeItem('nl2sql_user')
+      localStorage.removeItem('nl2sql_role')
+      if (import.meta.env.DEV) router.push({ name: 'login' })
+      else goPortalLogin()
       ElMessage.error('登录已过期，请重新登录')
     } else if (isAuthPageReq) {
       ElMessage.error(typeof msg === 'string' ? msg : '用户名或密码错误')

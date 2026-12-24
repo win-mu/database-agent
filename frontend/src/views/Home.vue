@@ -266,6 +266,7 @@ import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import api from '../api'
+import { goPortalLogin } from '../router'
 import ChatMessage from '../components/ChatMessage.vue'
 import Datasources from '../components/Datasources.vue'
 import CreateDb from '../components/CreateDb.vue'
@@ -327,7 +328,10 @@ async function run() {
     })
     if (resp.status === 401) {
       localStorage.removeItem('nl2sql_token')
-      router.push({ name: 'login' })
+      localStorage.removeItem('nl2sql_user')
+      localStorage.removeItem('nl2sql_role')
+      if (import.meta.env.DEV) router.push({ name: 'login' })
+      else goPortalLogin()
       ElMessage.error('登录已过期')
       return
     }
@@ -514,7 +518,8 @@ function logout() {
   localStorage.removeItem('nl2sql_token')
   localStorage.removeItem('nl2sql_user')
   localStorage.removeItem('nl2sql_role')
-  router.push({ name: 'login' })
+  if (import.meta.env.DEV) router.push({ name: 'login' })
+  else goPortalLogin()
 }
 
 onMounted(async () => {
