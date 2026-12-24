@@ -1,145 +1,229 @@
 <template>
-  <div class="home">
-    <!-- 顶栏 -->
-    <header class="topbar">
-      <span class="brand">🤖 NL2SQL</span>
-      <nav class="tabs">
-        <span :class="{ on: tab === 'query' }" @click="tab = 'query'">对话</span>
-        <span :class="{ on: tab === 'ingest' }" @click="switchIngest">建库</span>
-        <span :class="{ on: tab === 'history' }" @click="switchHistory">历史</span>
-        <span :class="{ on: tab === 'datasources' }" @click="switchDatasources">数据源</span>
-      </nav>
-      <span class="user">
-        {{ username }}
-        <el-tag v-if="role === 'admin'" size="small" type="warning">管理员</el-tag>
-        <el-button link type="primary" @click="pwdDlg = true">改密</el-button>
-        <el-button link type="primary" @click="logout">退出</el-button>
-      </span>
-    </header>
-
-    <!-- ===== 对话页（ChatGPT 式） ===== -->
-    <main v-if="tab === 'query'" class="chat">
-      <div class="chat-stream" ref="streamEl">
-        <el-empty v-if="!messages.length && !running"
-                  description="用中文提问，如：查询工资大于5000的员工" />
-
-        <div v-for="(m, mi) in messages" :key="mi" class="turn">
-          <!-- 用户气泡 -->
-          <div class="bubble-user">
-            {{ m.question }}
-            <span class="bubble-meta" v-if="m.dsName"> · {{ m.dsName }}</span>
-          </div>
-          <!-- AI 回复：推理折叠 + 关键产出 -->
-          <div class="bubble-ai">
-            <ChatMessage :events="m.events" @confirm="doConfirm" />
-          </div>
-        </div>
-
-        <!-- 正在进行的一轮（占位，事件流实时填入） -->
-        <div v-if="running && pending" class="turn">
-          <div class="bubble-user">{{ pending.question }}</div>
-          <div class="bubble-ai">
-            <ChatMessage :events="pending.events" @confirm="doConfirm" />
-          </div>
-        </div>
-
-        <div class="agentstate" v-if="!agentReady && agentReady !== null">
-          ⚠️ Agent 未就绪：{{ agentError || '请检查 .env 配置' }}
+  <div class="app-shell">
+    <!-- ============ 侧边导航（移动端变为顶部横向滑动条） ============ -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">N</div>
+        <div>
+          <b>NL2SQL</b>
+          <span class="dim">流式查询中台</span>
         </div>
       </div>
 
-      <!-- 底部输入区 -->
-      <div class="composer">
-        <div class="composer-bar">
-          <el-select v-model="datasourceId" placeholder="默认数据源" clearable
-                     style="width: 240px" size="small" @focus="loadDatasources">
-            <el-option v-for="d in dsOptions" :key="d.id"
-                       :label="`${d.name}（${d.host}/${d.dbname}）`" :value="d.id" />
-          </el-select>
-          <span class="dshint">切换后自动重读该库表结构</span>
+      <div class="nav-group">
+        <div class="nav-group-label">查询台</div>
+        <button class="nav-item" :class="{ active: tab === 'query' }" @click="tab = 'query'">对话查询</button>
+        <button class="nav-item" :class="{ active: tab === 'history' }" @click="switchHistory">查询历史</button>
+      </div>
+
+      <div class="nav-group">
+        <div class="nav-group-label">数据</div>
+        <button class="nav-item" :class="{ active: tab === 'ingest' }" @click="tab = 'ingest'">一键建库</button>
+        <button class="nav-item" :class="{ active: tab === 'datasources' }" @click="switchDatasources">数据源</button>
+      </div>
+
+      <div class="side-user">
+        <div class="who">
+          <span class="avatar">{{ initial }}</span>
+          <span class="uname">{{ username }}</span>
+          <span v-if="role === 'admin'" class="badge warn">管理员</span>
         </div>
-        <div class="composer-input">
-          <el-input v-model="question" type="textarea" :rows="2"
-                    placeholder="输入问题，Enter 发送 · Shift+Enter 换行"
-                    @keydown.enter.exact.prevent="run" />
-          <el-button type="primary" :loading="running" class="send"
-                    @click="run">{{ running ? '思考中' : '发送' }}</el-button>
+        <div class="user-links">
+          <button class="linkbtn" @click="pwdDlg = true">改密</button>
+          <button class="linkbtn" @click="logout">退出</button>
         </div>
       </div>
-    </main>
+    </aside>
 
-    <!-- ===== 建库页 ===== -->
-    <main v-else-if="tab === 'ingest'" class="body">
-      <CreateDb @created="onDbCreated" />
-    </main>
+    <!-- ============ 主区 ============ -->
+    <main class="main">
+      <header class="page-head">
+        <div class="head-text">
+          <h1>{{ meta.title }} <span class="dim">{{ meta.en }}</span></h1>
+          <div class="tagline">{{ meta.tagline }}</div>
+        </div>
+        <div class="pill" :class="status.cls">
+          <span v-if="running" class="dotspin"></span>{{ status.text }}
+        </div>
+      </header>
 
-    <!-- ===== 历史页 ===== -->
-    <main v-else-if="tab === 'history'" class="body">
-      <div class="histbar">
-        <span class="hinthist" v-if="role === 'admin'">
-          管理员视图：可见全部账户（含已删除），可恢复
-        </span>
-        <span class="hinthist" v-else>仅显示你自己的查询历史</span>
-        <el-popconfirm title="清空你的全部历史？（管理员仍可看见并恢复）"
-                       @confirm="clearHistory">
-          <template #reference>
-            <el-button type="danger" size="small" plain>清空我的历史</el-button>
-          </template>
-        </el-popconfirm>
-      </div>
-      <el-table :data="history" v-loading="histLoading" stripe
-                @row-click="openDetail" class="hist">
-        <el-table-column prop="created_at" label="时间" width="170" />
-        <el-table-column prop="username" label="用户" width="100"
-                         v-if="role === 'admin'" />
-        <el-table-column prop="question" label="问题" min-width="200" show-overflow-tooltip />
-        <el-table-column label="状态" width="100">
-          <template #default="{ row }">
-            <el-tag v-if="row.deleted" size="small" type="info">已删除</el-tag>
-            <el-tag v-else size="small"
-                    :type="row.status === 'success' ? 'success' : 'danger'">
-              {{ row.status === 'success' ? '成功' : '失败' }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="steps" label="步数" width="70" />
-        <el-table-column label="耗时" width="90">
-          <template #default="{ row }">
-            {{ row.elapsed_ms != null ? (row.elapsed_ms / 1000).toFixed(1) + 's' : '-' }}
-          </template>
-        </el-table-column>
-        <el-table-column prop="row_count" label="行数" width="70" />
-        <el-table-column label="操作" width="90" fixed="right">
-          <template #default="{ row }">
-            <el-popconfirm v-if="!row.deleted" title="删除这条历史？"
-                           @confirm.stop="removeOne(row)">
-              <template #reference>
-                <el-button link type="danger" @click.stop>删除</el-button>
+      <!-- ===== 对话页 ===== -->
+      <section v-if="tab === 'query'" class="view chat-view">
+        <div class="chat-stream" ref="streamEl">
+          <div v-if="agentReady === false" class="alertbar err agent-warn">
+            ⚠️ Agent 未就绪：{{ agentError || '请检查 .env 配置' }}
+          </div>
+
+          <div v-if="!messages.length && !running" class="chat-empty">
+            <div class="ce-logo">N</div>
+            <div class="ce-title">用中文提问，AI 自动写 SQL 并查库</div>
+            <div class="ce-sub">ReAct 推理过程实时可见 · 思考 → 调工具 → SQL → 结果</div>
+            <div class="ce-chips">
+              <button v-for="q in examples" :key="q" class="chip" @click="question = q">{{ q }}</button>
+            </div>
+          </div>
+
+          <div v-for="(m, mi) in messages" :key="mi" class="turn">
+            <div class="bubble-user">
+              {{ m.question }}
+              <span class="bubble-meta" v-if="m.dsName"> · {{ m.dsName }}</span>
+            </div>
+            <div class="bubble-ai">
+              <ChatMessage :events="m.events" @confirm="doConfirm" />
+            </div>
+          </div>
+
+          <!-- 正在进行的一轮（占位，事件流实时填入） -->
+          <div v-if="running && pending" class="turn">
+            <div class="bubble-user">{{ pending.question }}</div>
+            <div class="bubble-ai">
+              <div v-if="!pending.events.length" class="thinking"><i></i><i></i><i></i></div>
+              <ChatMessage v-else :events="pending.events" @confirm="doConfirm" />
+            </div>
+          </div>
+        </div>
+
+        <!-- 底部输入区 -->
+        <div class="composer">
+          <div class="composer-inner">
+            <div class="composer-bar">
+              <el-select v-model="datasourceId" placeholder="默认数据源" clearable
+                         size="small" class="ds-select" @focus="loadDatasources">
+                <el-option v-for="d in dsOptions" :key="d.id"
+                           :label="`${d.name}（${d.host}/${d.dbname}）`" :value="d.id" />
+              </el-select>
+              <span class="dshint">切换后自动重读该库表结构</span>
+            </div>
+            <div class="composer-input">
+              <el-input v-model="question" type="textarea" :rows="2" resize="none"
+                        class="q-input" placeholder="输入问题，Enter 发送 · Shift+Enter 换行"
+                        @keydown.enter.exact.prevent="run" />
+              <button class="send-btn" :disabled="running || !question.trim()" @click="run">
+                <span v-if="running" class="dotspin"></span>{{ running ? '思考中' : '发送' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===== 建库页 ===== -->
+      <section v-else-if="tab === 'ingest'" class="view body">
+        <CreateDb @created="onDbCreated" />
+      </section>
+
+      <!-- ===== 历史页 ===== -->
+      <section v-else-if="tab === 'history'" class="view body">
+        <div class="panel hist-panel">
+          <div class="panel-h">
+            <h3>🕘 查询记录 <span class="badge info">{{ histTotal }} 条</span></h3>
+            <div class="hist-tools">
+              <span class="hint" v-if="role === 'admin'">管理员视图：可见全部账户（含已删除），可恢复</span>
+              <span class="hint" v-else>仅显示你自己的查询历史</span>
+              <el-popconfirm title="清空你的全部历史？（管理员仍可看见并恢复）" @confirm="clearHistory">
+                <template #reference>
+                  <button class="btn sm danger">清空我的历史</button>
+                </template>
+              </el-popconfirm>
+            </div>
+          </div>
+
+          <div v-if="histLoading" class="empty">加载中…</div>
+          <div v-else-if="!history.length" class="empty">暂无查询记录，去「对话查询」问一个试试</div>
+          <template v-else>
+            <!-- 桌面端：表格 -->
+            <div class="tablewrap desktop-only">
+              <table class="tbl hist-tbl">
+                <thead>
+                  <tr>
+                    <th>时间</th><th v-if="role === 'admin'">用户</th><th>问题</th><th>状态</th>
+                    <th>步数</th><th>耗时</th><th>行数</th><th style="text-align: right">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="row in history" :key="row.id" @click="openDetail(row)">
+                    <td class="mono nowrap">{{ row.created_at }}</td>
+                    <td v-if="role === 'admin'">{{ row.username }}</td>
+                    <td class="qcell">{{ row.question }}</td>
+                    <td>
+                      <span class="badge" :class="row.deleted ? 'muted' : (row.status === 'success' ? 'ok' : 'err')">
+                        {{ row.deleted ? '已删除' : (row.status === 'success' ? '成功' : '失败') }}
+                      </span>
+                    </td>
+                    <td class="num">{{ row.steps }}</td>
+                    <td class="num">{{ row.elapsed_ms != null ? (row.elapsed_ms / 1000).toFixed(1) + 's' : '-' }}</td>
+                    <td class="num">{{ row.row_count }}</td>
+                    <td class="ops">
+                      <template v-if="!row.deleted">
+                        <el-popconfirm title="删除这条历史？" @confirm.stop="removeOne(row)">
+                          <template #reference>
+                            <button class="linkbtn danger" @click.stop>删除</button>
+                          </template>
+                        </el-popconfirm>
+                      </template>
+                      <button v-else-if="role === 'admin'" class="linkbtn" @click.stop="restoreOne(row)">恢复</button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- 移动端：卡片 -->
+            <div class="hcards">
+              <div v-for="row in history" :key="row.id" class="hcard" @click="openDetail(row)">
+                <div class="hcard-top">
+                  <span class="hcard-q">{{ row.question }}</span>
+                  <span class="badge" :class="row.deleted ? 'muted' : (row.status === 'success' ? 'ok' : 'err')">
+                    {{ row.deleted ? '已删除' : (row.status === 'success' ? '成功' : '失败') }}
+                  </span>
+                </div>
+                <div class="hcard-meta mono">
+                  <span>{{ row.created_at }}</span>
+                  <span v-if="role === 'admin'">· {{ row.username }}</span>
+                  <span>· {{ row.steps }} 步</span>
+                  <span v-if="row.elapsed_ms != null">· {{ (row.elapsed_ms / 1000).toFixed(1) }}s</span>
+                  <span>· {{ row.row_count }} 行</span>
+                </div>
+                <div class="hcard-ops">
+                  <template v-if="!row.deleted">
+                    <el-popconfirm title="删除这条历史？" @confirm.stop="removeOne(row)">
+                      <template #reference>
+                        <button class="linkbtn danger" @click.stop>删除</button>
+                      </template>
+                    </el-popconfirm>
+                  </template>
+                  <button v-else-if="role === 'admin'" class="linkbtn" @click.stop="restoreOne(row)">恢复</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 分页 -->
+            <div class="pager">
+              <button class="page-btn" :disabled="histPage <= 1" @click="gotoPage(histPage - 1)">‹</button>
+              <template v-for="(p, i) in pageNumbers" :key="i">
+                <span v-if="p === '…'" class="page-gap">…</span>
+                <button v-else class="page-btn" :class="{ active: p === histPage }" @click="gotoPage(p)">{{ p }}</button>
               </template>
-            </el-popconfirm>
-            <el-button v-else-if="role === 'admin'" link type="primary"
-                       @click.stop="restoreOne(row)">恢复</el-button>
+              <button class="page-btn" :disabled="histPage >= totalPages" @click="gotoPage(histPage + 1)">›</button>
+              <span class="hint">第 {{ histPage }} / {{ totalPages }} 页 · 共 {{ histTotal }} 条</span>
+            </div>
           </template>
-        </el-table-column>
-      </el-table>
-      <el-pagination v-model:current-page="histPage" :page-size="10"
-                     :total="histTotal" layout="total, prev, pager, next"
-                     class="pager" @current-change="loadHistory" />
-    </main>
+        </div>
+      </section>
 
-    <!-- ===== 数据源页 ===== -->
-    <main v-else class="body">
-      <Datasources @changed="loadDatasources" />
+      <!-- ===== 数据源页 ===== -->
+      <section v-else class="view body">
+        <Datasources @changed="loadDatasources" />
+      </section>
     </main>
 
     <!-- 历史详情：完整事件回放 -->
-    <el-drawer v-model="detailOpen" size="640px" :title="detail.question">
+    <el-drawer v-model="detailOpen" size="640px" :title="detail.question || '历史详情'">
       <div class="detail-meta">
-        <el-tag v-if="detail.deleted" type="info">已删除</el-tag>
-        <el-tag v-else :type="detail.status === 'success' ? 'success' : 'danger'">
+        <span v-if="detail.deleted" class="badge muted">已删除</span>
+        <span v-else class="badge" :class="detail.status === 'success' ? 'ok' : 'err'">
           {{ detail.status === 'success' ? '成功' : '失败' }}
-        </el-tag>
-        <span>{{ detail.created_at }}</span>
+        </span>
+        <span class="mono">{{ detail.created_at }}</span>
         <span v-if="detail.username">· {{ detail.username }}</span>
         <span v-if="detail.steps">· {{ detail.steps }} 步</span>
         <span v-if="detail.elapsed_ms">· {{ (detail.elapsed_ms / 1000).toFixed(1) }}s</span>
@@ -151,14 +235,14 @@
 
     <!-- 改密码 -->
     <el-dialog v-model="pwdDlg" title="修改密码" width="400px">
-      <el-form :model="pwdForm" label-width="80px">
+      <el-form :model="pwdForm" label-position="top" class="pwd-form">
         <el-form-item label="原密码" required>
           <el-input v-model="pwdForm.old_password" type="password"
                     show-password autocomplete="current-password" />
         </el-form-item>
         <el-form-item label="新密码" required>
           <el-input v-model="pwdForm.new_password" type="password" show-password
-                    placeholder="至少6位" autocomplete="new-password" />
+                    placeholder="至少 6 位" autocomplete="new-password" />
         </el-form-item>
         <el-form-item label="确认新密码" required>
           <el-input v-model="pwdForm.confirm" type="password" show-password
@@ -166,17 +250,19 @@
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="pwdDlg = false">取消</el-button>
-        <el-button type="primary" :loading="pwdSaving" @click="changePwd">
-          确认修改
-        </el-button>
+        <div class="dlg-foot">
+          <button class="btn ghost" @click="pwdDlg = false">取消</button>
+          <button class="btn primary" :disabled="pwdSaving" @click="changePwd">
+            <span v-if="pwdSaving" class="dotspin"></span>确认修改
+          </button>
+        </div>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import api from '../api'
@@ -187,6 +273,7 @@ import CreateDb from '../components/CreateDb.vue'
 const router = useRouter()
 const username = localStorage.getItem('nl2sql_user') || 'admin'
 const role = localStorage.getItem('nl2sql_role') || 'user'
+const initial = (username || 'U').slice(0, 1).toUpperCase()
 
 const tab = ref('query')
 const question = ref('')
@@ -198,6 +285,27 @@ const pending = ref(null)         // 进行中的轮次 {question, dsName, event
 const agentReady = ref(null)
 const agentError = ref('')
 const streamEl = ref(null)
+
+// ---- 页面标题 / 状态药丸 / 示例问题 ----
+const TAB_META = {
+  query: { title: '对话查询', en: 'Query', tagline: '中文提问 → AI 自动写 SQL 并查库，推理过程实时可见' },
+  ingest: { title: '一键建库', en: 'Ingest', tagline: '文本 → 提取表结构 → 确认建库，建好直接提问' },
+  history: { title: '查询历史', en: 'History', tagline: '每一次提问与结果都可回看，管理员还能恢复已删除记录' },
+  datasources: { title: '数据源', en: 'Datasources', tagline: '接入自己的 MySQL 库，密码加密存储、永不回显' },
+}
+const meta = computed(() => TAB_META[tab.value] || TAB_META.query)
+const status = computed(() => {
+  if (running.value) return { text: '查询中…', cls: 'running' }
+  if (agentReady.value === false) return { text: 'Agent 未就绪', cls: 'err' }
+  if (agentReady.value === null) return { text: '检查中…', cls: '' }
+  return { text: '服务正常', cls: 'ok' }
+})
+const examples = [
+  '查询工资大于 5000 的员工',
+  '统计各部门的平均薪资',
+  '按月份汇总支出金额',
+  '找出最近 7 天新增的记录',
+]
 
 // ---- 查询（对话流） ----
 async function run() {
@@ -283,7 +391,6 @@ async function loadDatasources() {
 }
 
 // ---- 建库 ----
-function switchIngest() { tab.value = 'ingest' }
 function onDbCreated(dsId) {
   datasourceId.value = dsId
   loadDatasources()
@@ -299,6 +406,19 @@ const histTotal = ref(0)
 const detailOpen = ref(false)
 const detail = ref({})
 
+const totalPages = computed(() => Math.max(1, Math.ceil(histTotal.value / 10)))
+const pageNumbers = computed(() => {
+  const total = totalPages.value
+  const cur = histPage.value
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1)
+  const list = [1]
+  if (cur > 4) list.push('…')
+  for (let i = Math.max(2, cur - 1); i <= Math.min(total - 1, cur + 1); i++) list.push(i)
+  if (cur < total - 3) list.push('…')
+  list.push(total)
+  return list
+})
+
 async function loadHistory() {
   histLoading.value = true
   try {
@@ -310,6 +430,12 @@ async function loadHistory() {
   } finally {
     histLoading.value = false
   }
+}
+
+function gotoPage(p) {
+  if (p < 1 || p > totalPages.value || p === histPage.value) return
+  histPage.value = p
+  loadHistory()
 }
 
 function switchHistory() {
@@ -333,6 +459,7 @@ async function removeOne(row) {
   try {
     await api.delete(`/history/${row.id}`)
     ElMessage.success('已删除（管理员仍可看见并恢复）')
+    if (history.value.length <= 1 && histPage.value > 1) histPage.value -= 1
     loadHistory()
   } catch { /* 拦截器已提示 */ }
 }
@@ -403,69 +530,271 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.home { height: 100vh; display: flex; flex-direction: column;
-        background: #0b1220; }
-
-/* ---- 顶栏 ---- */
-.topbar { display: flex; align-items: center; justify-content: space-between;
-          padding: 0 20px; height: 50px; background: #111827;
-          border-bottom: 1px solid #1f2937; flex-shrink: 0; }
-.brand { font-weight: 700; font-size: 15px; color: #e2e8f0; }
-.tabs { display: flex; gap: 6px; font-size: 14px; }
-.tabs span { cursor: pointer; color: #94a3b8; padding: 6px 14px;
-             border-radius: 8px; }
-.tabs span:hover { background: #1f2937; color: #e2e8f0; }
-.tabs span.on { background: #0ea5e922; color: #38bdf8; font-weight: 600; }
-.user { font-size: 13px; color: #cbd5e1; display: flex; align-items: center; gap: 8px; }
-
-/* ---- 对话流 ---- */
-.chat { flex: 1; display: flex; flex-direction: column; min-height: 0; }
-.chat-stream {
-  flex: 1; overflow-y: auto; padding: 24px 0 12px;
-  max-width: 860px; width: 100%; margin: 0 auto;
+/* ============ 外壳布局 ============ */
+.app-shell {
+  display: flex; gap: 16px; align-items: stretch;
+  width: 100%; max-width: 1480px; margin: 0 auto;
+  padding: 16px; height: 100dvh; overflow: hidden;
 }
-.turn { margin-bottom: 20px; display: flex; flex-direction: column; gap: 10px; }
+
+/* ============ 侧边导航 ============ */
+.sidebar {
+  width: 208px; flex: none; max-height: 100%;
+  background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+  padding: 14px 10px; display: flex; flex-direction: column;
+  overflow-y: auto; overflow-x: hidden;
+}
+.brand { display: flex; align-items: center; gap: 10px; padding: 6px 10px 16px; }
+.brand .logo {
+  width: 30px; height: 30px; border-radius: 9px; flex: none;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  display: flex; align-items: center; justify-content: center;
+  font-size: 15px; font-weight: 800; color: #fff;
+  box-shadow: 0 6px 16px rgba(91, 124, 250, .3);
+}
+.brand b { display: block; letter-spacing: 2px; font-size: 14.5px; font-weight: 700; line-height: 1.3; }
+.brand .dim { color: var(--muted); font-size: 10.5px; display: block; line-height: 1.4; letter-spacing: 2px; }
+
+.nav-group { margin-bottom: 14px; }
+.nav-group-label {
+  font-size: 10px; letter-spacing: 3px; color: var(--dim); padding: 8px 13px 6px;
+  text-transform: uppercase; font-weight: 600;
+}
+.nav-item {
+  position: relative; display: block; width: 100%;
+  padding: 10px 14px; margin: 2px 0; border-radius: 10px; border: 1px solid transparent;
+  background: transparent; color: var(--muted); cursor: pointer; text-align: left;
+  font-size: 13.5px; letter-spacing: 1.5px; font-weight: 500;
+  transition: color .15s ease, background .15s ease;
+}
+.nav-item:hover { background: rgba(255, 255, 255, .05); color: var(--text); }
+.nav-item.active {
+  color: #fff; font-weight: 600; letter-spacing: 2px;
+  background: linear-gradient(90deg, rgba(91, 124, 250, .22), rgba(91, 124, 250, .06));
+}
+.nav-item.active::before {
+  content: ""; position: absolute; left: 0; top: 22%; bottom: 22%; width: 3px;
+  border-radius: 3px; background: var(--accent);
+}
+
+.side-user {
+  margin-top: auto; padding: 12px 6px 2px; border-top: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.who { display: flex; align-items: center; gap: 8px; font-size: 13px; min-width: 0; }
+.avatar {
+  width: 26px; height: 26px; border-radius: 8px; flex: none;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  display: flex; align-items: center; justify-content: center;
+  color: #fff; font-weight: 700; font-size: 12px;
+}
+.uname { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.user-links { display: flex; gap: 2px; }
+
+/* ============ 主区 ============ */
+.main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.page-head {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 14px; margin-bottom: 12px; flex-wrap: wrap; flex: none;
+}
+.head-text { min-width: 0; }
+.page-head h1 { font-size: 22px; font-weight: 700; letter-spacing: .5px; line-height: 1.3; }
+.page-head h1 .dim { color: var(--muted); font-weight: 400; font-size: 15px; margin-left: 4px; letter-spacing: 0; }
+.tagline { color: var(--muted); font-size: 12px; margin-top: 3px; }
+
+.view { flex: 1; min-height: 0; animation: viewIn .18s ease; }
+@keyframes viewIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+.view.body { overflow-y: auto; overflow-x: hidden; padding-right: 2px; padding-bottom: 4px; }
+
+/* ============ 对话页 ============ */
+.chat-view { display: flex; flex-direction: column; width: 100%; max-width: 920px; margin: 0 auto; }
+.chat-stream { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 4px 2px 14px; }
+.agent-warn { margin-bottom: 12px; }
+
+.chat-empty { max-width: 540px; margin: 8vh auto 0; text-align: center; padding: 0 8px; }
+.ce-logo {
+  width: 52px; height: 52px; border-radius: 16px; margin: 0 auto 14px;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  display: flex; align-items: center; justify-content: center;
+  font-weight: 800; font-size: 22px; color: #fff;
+  box-shadow: 0 10px 30px rgba(91, 124, 250, .3);
+}
+.ce-title { font-size: 18px; font-weight: 700; }
+.ce-sub { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+.ce-chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 18px; }
+.chip {
+  padding: 8px 13px; border-radius: 999px; border: 1px solid var(--line);
+  background: rgba(255, 255, 255, .03); color: var(--muted); font-size: 12.5px;
+  cursor: pointer; transition: color .15s, border-color .15s, background .15s;
+}
+.chip:hover { color: var(--text); border-color: rgba(255, 255, 255, .24); background: rgba(255, 255, 255, .06); }
+
+.turn { margin-bottom: 18px; display: flex; flex-direction: column; gap: 8px; }
 .bubble-user {
-  align-self: flex-end; max-width: 78%;
-  background: #1d4ed8; color: #f1f5f9;
-  padding: 10px 16px; border-radius: 16px 16px 4px 16px;
-  font-size: 14px; line-height: 1.6; white-space: pre-wrap;
+  align-self: flex-end; max-width: 80%;
+  background: linear-gradient(135deg, rgba(91, 124, 250, .96), rgba(108, 132, 255, .88));
+  color: #fff; padding: 10px 15px;
+  border-radius: 14px 14px 4px 14px;
+  font-size: 14px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
+  box-shadow: 0 4px 16px rgba(91, 124, 250, .18);
 }
-.bubble-meta { opacity: .65; font-size: 12px; }
-.bubble-ai {
-  align-self: flex-start; max-width: 96%;
-  background: #111827; border: 1px solid #1f2937;
-  padding: 12px 14px; border-radius: 16px 16px 16px 4px;
-}
-.agentstate { background: #7f1d1d; color: #fca5a5; padding: 8px 14px;
-              border-radius: 8px; font-size: 13px; }
+.bubble-meta { opacity: .7; font-size: 11.5px; }
+.bubble-ai { align-self: stretch; max-width: 100%; min-width: 0; }
 
-/* ---- 输入区 ---- */
-.composer {
-  flex-shrink: 0; padding: 10px 20px 16px;
-  max-width: 860px; width: 100%; margin: 0 auto;
-  background: #0b1220;
+.thinking { display: flex; gap: 5px; padding: 13px 14px; }
+.thinking i {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--muted);
+  animation: tBounce 1.2s infinite ease-in-out;
+}
+.thinking i:nth-child(2) { animation-delay: .15s; }
+.thinking i:nth-child(3) { animation-delay: .3s; }
+@keyframes tBounce {
+  0%, 60%, 100% { transform: translateY(0); opacity: .4; }
+  30% { transform: translateY(-4px); opacity: 1; }
+}
+
+/* ---- 底部输入区 ---- */
+.composer { flex: none; padding-top: 10px; }
+.composer-inner {
+  background: rgba(21, 24, 35, .92);
+  border: 1px solid var(--line); border-radius: 16px;
+  padding: 10px 12px 12px;
+  box-shadow: 0 -8px 30px rgba(0, 0, 0, .22);
+  backdrop-filter: blur(6px);
 }
 .composer-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-.dshint { font-size: 12px; color: #64748b; }
+.ds-select { width: 240px; max-width: 68vw; }
+.ds-select :deep(.el-select__wrapper) { min-height: 28px; border-radius: 9px !important; }
+.dshint { font-size: 11.5px; color: var(--dim); }
 .composer-input { display: flex; gap: 10px; align-items: flex-end; }
-.composer-input :deep(textarea) { background: #111827; }
-.send { width: 88px; height: 54px; font-size: 15px; }
+.q-input { flex: 1; min-width: 0; }
+.q-input :deep(.el-textarea__inner) {
+  background: rgba(255, 255, 255, .04);
+  border-radius: 12px;
+  padding: 10px 12px;
+  font-size: 14px; line-height: 1.55;
+  color: var(--text);
+  box-shadow: 0 0 0 1px var(--line) inset;
+}
+.q-input :deep(.el-textarea__inner:focus) { box-shadow: 0 0 0 1px var(--accent) inset; }
+.send-btn {
+  flex: none; height: 46px; min-width: 84px; padding: 0 18px;
+  border-radius: 12px; border: 1px solid var(--accent);
+  background: var(--accent); color: #fff;
+  font-size: 14px; font-weight: 700; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  transition: background .15s, border-color .15s, transform .06s;
+}
+.send-btn:hover:not(:disabled) { background: var(--accent-2); border-color: var(--accent-2); }
+.send-btn:active:not(:disabled) { transform: scale(.97); }
+.send-btn:disabled { opacity: .45; cursor: not-allowed; }
 
-/* ---- 其它页 ---- */
-.body { flex: 1; overflow-y: auto; padding: 18px 24px;
-        max-width: 960px; width: 100%; margin: 0 auto; }
-.histbar { display: flex; justify-content: space-between; align-items: center;
-           margin-bottom: 10px; }
-.hinthist { font-size: 12px; color: #64748b; }
-.pager { margin-top: 14px; display: flex; justify-content: flex-end; }
-.detail-meta { display: flex; align-items: center; gap: 10px; font-size: 13px;
-               color: #94a3b8; margin-bottom: 14px; flex-wrap: wrap; }
-.hist :deep(tbody tr) { cursor: pointer; }
-.stream { display: flex; flex-direction: column; gap: 10px; }
+/* ============ 历史页 ============ */
+.hist-panel { width: 100%; max-width: 1080px; margin: 0 auto; }
+.hist-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+.hist-tools .hint { margin: 0; }
+.hist-tbl tbody tr { cursor: pointer; }
+.qcell { min-width: 220px; max-width: 420px; color: var(--text); }
+.nowrap { white-space: nowrap; }
+.ops { text-align: right; white-space: nowrap; }
+.ops .linkbtn { padding: 2px 8px; }
 
-/* 滚动条 */
-.chat-stream::-webkit-scrollbar, .body::-webkit-scrollbar { width: 6px; }
-.chat-stream::-webkit-scrollbar-thumb, .body::-webkit-scrollbar-thumb {
-  background: #334155; border-radius: 3px; }
+.hcards { display: none; flex-direction: column; gap: 10px; }
+.hcard {
+  background: rgba(255, 255, 255, .03); border: 1px solid var(--line);
+  border-radius: 14px; padding: 12px 13px; cursor: pointer;
+  transition: background .15s ease, border-color .15s ease;
+}
+.hcard:hover { background: rgba(255, 255, 255, .05); border-color: var(--line-strong); }
+.hcard-top { display: flex; align-items: flex-start; gap: 10px; justify-content: space-between; }
+.hcard-q { font-size: 14px; line-height: 1.55; font-weight: 500; word-break: break-word; }
+.hcard-meta {
+  display: flex; flex-wrap: wrap; gap: 3px 6px;
+  font-size: 11px; color: var(--muted); margin-top: 8px;
+}
+.hcard-ops { display: flex; justify-content: flex-end; margin-top: 4px; }
+
+/* ============ 详情抽屉 / 弹窗 ============ */
+.detail-meta {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: 12px; color: var(--muted); margin-bottom: 14px;
+}
+.stream { display: flex; flex-direction: column; gap: 8px; padding-bottom: 8px; }
+.pwd-form :deep(.el-form-item) { margin-bottom: 12px; }
+.pwd-form :deep(.el-form-item__label) { padding-bottom: 4px !important; line-height: 1.4 !important; }
+.dlg-foot { display: flex; justify-content: flex-end; gap: 10px; }
+.dlg-foot .btn { min-width: 96px; }
+
+/* ============ 移动端（≤880px） ============ */
+@media (max-width: 880px) {
+  .app-shell {
+    flex-direction: column; gap: 10px;
+    padding: 10px 10px calc(10px + env(safe-area-inset-bottom));
+  }
+  .sidebar {
+    width: 100%; flex-direction: row; align-items: center; flex: none;
+    max-height: none; overflow-x: auto; overflow-y: hidden;
+    padding: 8px; gap: 4px; border-radius: 14px;
+    scrollbar-width: none; -webkit-overflow-scrolling: touch;
+  }
+  .sidebar::-webkit-scrollbar { display: none; }
+  .brand, .nav-group-label { display: none; }
+  .nav-group { display: flex; margin: 0; gap: 4px; flex: none; }
+  .nav-item {
+    white-space: nowrap; width: auto; padding: 8px 12px; margin: 0;
+    font-size: 13px; letter-spacing: .5px; flex: none;
+  }
+  .nav-item.active { letter-spacing: .5px; }
+  .nav-item.active::before { top: auto; bottom: 2px; left: 25%; right: 25%; width: auto; height: 2px; }
+  .side-user {
+    margin: 0 0 0 auto; padding: 0 2px 0 8px; flex: none;
+    border-top: none; border-left: 1px solid var(--line);
+    flex-direction: row; align-items: center; gap: 6px;
+  }
+  .who { font-size: 12px; gap: 6px; }
+  .avatar { width: 24px; height: 24px; font-size: 11px; }
+  .uname { max-width: 72px; }
+
+  .page-head { margin-bottom: 10px; align-items: center; flex-wrap: nowrap; gap: 8px; }
+  .page-head h1 {
+    font-size: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .page-head h1 .dim { font-size: 12px; }
+  .tagline { display: none; }
+  .pill { padding: 4px 10px; font-size: 11px; flex: none; }
+
+  .view.body { padding-right: 0; }
+
+  .chat-empty { margin-top: 5vh; }
+  .ce-logo { width: 46px; height: 46px; border-radius: 14px; font-size: 20px; margin-bottom: 12px; }
+  .ce-title { font-size: 16px; }
+  .ce-sub { font-size: 11.5px; }
+  .chip { font-size: 12px; padding: 7px 11px; }
+
+  .chat-stream { padding-bottom: 10px; }
+  .turn { margin-bottom: 14px; gap: 6px; }
+  .bubble-user { max-width: 88%; font-size: 13.5px; padding: 9px 13px; }
+
+  .composer { padding-top: 8px; }
+  .composer-inner { padding: 8px 9px 9px; border-radius: 14px; }
+  .dshint { display: none; }
+  .ds-select { width: 100%; max-width: 100%; flex: 1; }
+  .send-btn { height: 42px; min-width: 74px; padding: 0 14px; font-size: 13.5px; }
+  .q-input :deep(.el-textarea__inner) { font-size: 16px; padding: 9px 11px; }
+
+  .hist-panel { padding: 13px 12px; }
+  .hist-tools { justify-content: space-between; width: 100%; }
+  .hcards { display: flex; }
+  .dlg-foot .btn { flex: 1; }
+}
+
+/* 窄屏手机（≤560px）：收紧导航条，让 4 个导航 + 改密/退出 一屏放下 */
+@media (max-width: 560px) {
+  .sidebar { gap: 2px; padding: 7px 8px; }
+  .nav-item { padding: 8px 9px; font-size: 12.5px; letter-spacing: 0; }
+  .nav-item.active { letter-spacing: 0; }
+  .who { display: none; }
+  .side-user { padding: 0 0 0 6px; }
+  .user-links .linkbtn { padding: 3px 4px; font-size: 11.5px; }
+}
 </style>

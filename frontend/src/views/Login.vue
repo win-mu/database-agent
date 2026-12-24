@@ -1,15 +1,19 @@
 <template>
   <div class="login-page">
-    <el-card class="login-card">
-      <h2 class="brand">🤖 NL2SQL 流式查询</h2>
+    <div class="login-card">
+      <div class="lc-head">
+        <div class="lc-logo">N</div>
+        <h2 class="brand">NL2SQL <span class="brand-sub">流式查询</span></h2>
+      </div>
       <p class="sub">ReAct 推理过程实时可见 · 思考 → 调工具 → SQL → 结果</p>
 
-      <el-tabs v-model="mode" class="tabs">
-        <el-tab-pane label="登录" name="login" />
-        <el-tab-pane label="注册" name="register" />
-      </el-tabs>
+      <!-- 登录 / 注册切换 -->
+      <div class="seg">
+        <button type="button" :class="{ on: mode === 'login' }" @click="mode = 'login'">登录</button>
+        <button type="button" :class="{ on: mode === 'register' }" @click="mode = 'register'">注册</button>
+      </div>
 
-      <el-form size="large" @submit.prevent="submit">
+      <el-form size="large" class="login-form" @submit.prevent="submit">
         <el-form-item>
           <el-input v-model="form.username" placeholder="用户名（2~32位）" clearable />
         </el-form-item>
@@ -27,20 +31,22 @@
                name="website" tabindex="-1" autocomplete="off"
                aria-hidden="true" class="honeypot" />
 
-        <el-button type="primary" class="btn" :loading="loading"
-                   :disabled="mode === 'register' && waiting" @click="submit">
+        <button type="button" class="btn primary block lg" :disabled="loading || (mode === 'register' && waiting)"
+                @click="submit">
+          <span v-if="loading" class="dotspin"></span>
           {{ submitLabel }}
-        </el-button>
+        </button>
       </el-form>
 
       <p class="hint" v-if="mode === 'login'">
-        演示账号：admin / 2769531645 · 没有账号点上方「注册」
+        演示账号：admin / 2769531645 · 没有账号点上方<span class="nw">「注册」</span>
       </p>
       <p class="hint" v-else-if="waiting">
         为防机器人，{{ waitSec }} 秒后可提交 · 各账户历史/数据源互相隔离
       </p>
       <p class="hint" v-else>注册成功自动登录 · 各账户历史/数据源互相隔离</p>
-    </el-card>
+    </div>
+    <div class="login-foot">NL2SQL · 自然语言查库</div>
   </div>
 </template>
 
@@ -154,45 +160,75 @@ onBeforeUnmount(stopTick)
 
 <style scoped>
 .login-page {
-  height: 100vh; display: flex; align-items: center; justify-content: center;
+  min-height: 100dvh;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 24px 16px calc(24px + env(safe-area-inset-bottom));
+  position: relative; overflow: hidden;
+  background:
+    radial-gradient(900px 500px at 85% -10%, rgba(91, 124, 250, .18), transparent 60%),
+    radial-gradient(700px 420px at 0% 100%, rgba(138, 162, 255, .08), transparent 60%),
+    var(--bg);
+}
+/* 背景图弱化为氛围底纹，保证暗色卡片可读 */
+.login-page::before {
+  content: ""; position: absolute; inset: 0;
   background: url('/nl2.jpg') center / cover no-repeat;
-}
-/* 登录/注册卡片：仅边框勾勒；上半段磨砂、下半段透明（渐变） */
-.login-card {
-  width: 400px; padding: 10px 24px 20px;
-  position: relative;
-  isolation: isolate;            /* 让伪元素的 z-index:-1 只在卡片内生效 */
-  background: transparent;
-  border: 1px solid rgba(255, 255, 255, 0.55);
-  border-radius: 8px;
-  box-shadow: 0 2px 16px rgba(0, 0, 0, 0.25);
-}
-/* 磨砂层：背景色与模糊都从上往下渐隐 */
-.login-card::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  border-radius: inherit;
+  opacity: .16; filter: saturate(.85);
   pointer-events: none;
-  background: linear-gradient(180deg,
-    rgba(15, 23, 42, 0.45) 0%,
-    rgba(15, 23, 42, 0.18) 55%,
-    rgba(15, 23, 42, 0.02) 100%);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 40%, transparent 95%);
-  mask-image: linear-gradient(180deg, #000 0%, #000 40%, transparent 95%);
 }
-/* 文字提亮，保证在浅背景图上也看得清 */
-.brand { text-align: center; font-size: 22px; margin-bottom: 6px; color: #fff; text-shadow: 0 1px 4px rgba(0,0,0,0.6); }
-.sub { text-align: center; color: #dbeafe; font-size: 13px; margin-bottom: 8px; text-shadow: 0 1px 3px rgba(0,0,0,0.5); }
-.tabs { margin-bottom: 8px; }
-.btn { width: 100%; }
-.hint { text-align: center; color: #e2e8f0; font-size: 12px; margin-top: 12px; text-shadow: 0 1px 3px rgba(0,0,0,0.5); }
+.login-card {
+  position: relative; z-index: 1;
+  width: min(400px, 100%);
+  background: rgba(21, 24, 35, .86);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 26px 24px 22px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, .45);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+.lc-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+.lc-logo {
+  width: 40px; height: 40px; border-radius: 12px; flex: none;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  display: flex; align-items: center; justify-content: center;
+  font-weight: 800; font-size: 18px; color: #fff;
+  box-shadow: 0 8px 22px rgba(91, 124, 250, .35);
+}
+.brand { font-size: 19px; font-weight: 700; letter-spacing: .5px; color: var(--text); }
+.brand-sub { color: var(--muted); font-weight: 500; font-size: 13px; margin-left: 4px; letter-spacing: 0; }
+.sub { color: var(--muted); font-size: 12px; line-height: 1.55; margin-bottom: 16px; }
+
+.seg {
+  display: flex; background: rgba(255, 255, 255, .05);
+  border: 1px solid var(--line); border-radius: 12px; padding: 3px;
+  margin-bottom: 16px;
+}
+.seg button {
+  flex: 1; padding: 9px 0; border: none; background: transparent;
+  color: var(--muted); font-size: 13.5px; font-weight: 600;
+  cursor: pointer; border-radius: 9px; transition: background .15s, color .15s;
+}
+.seg button.on { background: var(--accent); color: #fff; box-shadow: 0 5px 14px rgba(91, 124, 250, .35); }
+
+.login-form :deep(.el-form-item) { margin-bottom: 12px; }
+.login-form :deep(.el-input__wrapper) { padding: 4px 12px; border-radius: 11px !important; }
+.login-form :deep(.el-input__inner) { height: 36px; font-size: 14.5px; }
+.btn.lg { padding: 13px 16px; font-size: 15px; border-radius: 12px; margin-top: 2px; }
+.hint { text-align: center; color: var(--muted); font-size: 12px; margin-top: 14px; line-height: 1.6; }
+.nw { white-space: nowrap; }
+.login-foot { position: relative; z-index: 1; margin-top: 16px; color: var(--dim); font-size: 11.5px; letter-spacing: 1.2px; }
+
 /* 蜜罐：视觉隐藏但仍在 DOM（不用 display:none，部分脚本会跳过） */
 .honeypot {
   position: absolute; left: -9999px; top: auto; width: 1px; height: 1px;
   overflow: hidden; opacity: 0; border: 0; padding: 0; margin: 0;
+}
+
+@media (max-width: 560px) {
+  .login-card { padding: 22px 18px 18px; border-radius: 18px; }
+  .brand { font-size: 17px; }
+  .sub { font-size: 11.5px; }
+  .lc-logo { width: 36px; height: 36px; border-radius: 11px; font-size: 16px; }
 }
 </style>

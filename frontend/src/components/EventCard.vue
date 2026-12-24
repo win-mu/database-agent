@@ -12,7 +12,7 @@
     </template>
 
     <template v-else-if="ev.type === 'tool'">
-      <div class="ev-title">🔧 调用工具 {{ ev.name }}</div>
+      <div class="ev-title">🔧 调用工具 <span class="ev-tag">{{ ev.name }}</span></div>
       <div class="ev-body mono">{{ ev.input }}</div>
     </template>
 
@@ -31,26 +31,24 @@
       <div class="ev-body nl">{{ ev.nl }}</div>
       <pre class="sql">{{ ev.sql }}</pre>
       <div v-if="!replay" class="btns">
-        <el-button size="small" type="primary"
-                   @click="$emit('confirm', ev.confirm_id, true)">✓ 确认执行</el-button>
-        <el-button size="small" type="danger" plain
-                   @click="$emit('confirm', ev.confirm_id, false)">✕ 取消</el-button>
+        <button class="btn primary sm" @click="$emit('confirm', ev.confirm_id, true)">✓ 确认执行</button>
+        <button class="btn danger sm" @click="$emit('confirm', ev.confirm_id, false)">✕ 取消</button>
         <span class="hint">超时 {{ ev.timeout }}s 未操作自动取消</span>
       </div>
-      <div v-else class="ev-body muted">（历史回放 · 无需操作）</div>
+      <div v-else class="ev-body muted replay-note">（历史回放 · 无需操作）</div>
     </template>
 
     <template v-else-if="ev.type === 'result'">
       <div class="ev-title">
         📊 查询结果 · 共 {{ ev.row_count }} 行
-        <span v-if="ev.truncated">（仅展示前50行）</span>
+        <span v-if="ev.truncated" class="ev-note">（仅展示前 50 行）</span>
       </div>
       <ResultChart :columns="ev.columns" :rows="ev.rows" />
     </template>
 
     <template v-else-if="ev.type === 'finish'">
       <div class="ev-title">✅ 完成 · {{ ev.steps }} 步 · {{ (ev.elapsed_ms / 1000).toFixed(1) }}s</div>
-      <div class="ev-body">{{ ev.answer }}</div>
+      <div class="ev-body answer">{{ ev.answer }}</div>
     </template>
 
     <template v-else-if="ev.type === 'error'">
@@ -72,31 +70,57 @@ defineEmits(['confirm'])
 </script>
 
 <style scoped>
-.ev { border-radius: 8px; padding: 10px 14px; font-size: 14px; line-height: 1.6;
-      border-left: 4px solid #64748b; background: #1e293b; }
-.ev-title { font-weight: 600; font-size: 13px; opacity: .9; margin-bottom: 4px; }
-.ev-body { white-space: pre-wrap; }
-.ev-body.muted, .muted { color: #94a3b8; }
-.mono { font-family: Consolas, monospace; font-size: 13px; color: #fbbf24; }
-.ev-body.obs { color: #94a3b8; max-height: 140px; overflow-y: auto; font-size: 13px; }
-.sql { background: #0f172a; padding: 8px 10px; border-radius: 6px;
-       color: #67e8f9; overflow-x: auto; font-size: 13px; font-family: Consolas, monospace; }
-table { border-collapse: collapse; margin-top: 6px; font-size: 13px; }
-th, td { border: 1px solid #334155; padding: 4px 12px; text-align: left; }
-th { background: #334155; }
+.ev {
+  border-radius: 14px; padding: 11px 14px;
+  font-size: 13.5px; line-height: 1.65;
+  background: var(--card); border: 1px solid var(--line);
+  border-left: 3px solid var(--dim);
+  min-width: 0;
+}
+.ev-title {
+  font-weight: 600; font-size: 12.5px; letter-spacing: .2px;
+  color: var(--text); margin-bottom: 4px;
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.ev-tag {
+  font-family: var(--mono); font-size: 11.5px; font-weight: 500;
+  color: var(--warn); background: rgba(251, 191, 36, .1);
+  padding: 1px 7px; border-radius: 6px;
+}
+.ev-note { font-weight: 400; font-size: 11.5px; color: var(--muted); }
+.ev-body { white-space: pre-wrap; word-break: break-word; color: var(--text-2); }
+.ev-body.muted, .muted { color: var(--muted); }
+.ev-body.answer { color: var(--text); }
+.mono { font-family: var(--mono); font-size: 12.5px; color: var(--warn); word-break: break-all; }
+.ev-body.obs {
+  color: var(--muted); max-height: 150px; overflow-y: auto; font-size: 12.5px;
+  background: #0d0f16; border: 1px solid var(--line); border-radius: 10px;
+  padding: 8px 10px; margin-top: 6px;
+}
+.sql {
+  margin: 6px 0 0; background: #0d0f16; border: 1px solid var(--line);
+  padding: 10px 12px; border-radius: 10px;
+  color: #9fd0ff; overflow-x: auto; font-size: 12.5px;
+  font-family: var(--mono); line-height: 1.6; white-space: pre;
+}
+.nl { color: #fde68a; margin-top: 2px; }
+.btns { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.btns .hint { font-size: 11.5px; color: var(--muted); }
+.replay-note { margin-top: 6px; }
 
-.t-step { border-color: #64748b; }
-.t-step_start { border-color: #64748b; }
-.t-step .ev-title { color: #94a3b8; }
-.t-thought { border-color: #8b5cf6; }
-.t-tool { border-color: #f59e0b; }
-.t-observation { border-color: #475569; }
-.t-sql { border-color: #22d3ee; }
-.t-result { border-color: #22c55e; }
-.t-finish { border-color: #22c55e; background: #052e16; }
-.t-error { border-color: #ef4444; background: #450a0a; }
-.t-sql_preview { border-color: #f59e0b; background: #451a03; }
-.nl { color: #fde68a; }
-.btns { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
-.hint { font-size: 12px; color: #94a3b8; }
+.t-step, .t-step_start { border-left-color: #64748b; }
+.t-step .ev-title, .t-step_start .ev-title { color: var(--muted); font-weight: 500; }
+.t-thought { border-left-color: var(--purple); }
+.t-tool { border-left-color: var(--warn); }
+.t-observation { border-left-color: #475569; }
+.t-sql { border-left-color: var(--cyan); }
+.t-sql .ev-title { color: var(--cyan); }
+.t-sql_preview { border-left-color: var(--warn); background: rgba(251, 191, 36, .055); }
+.t-sql_preview .ev-title { color: var(--warn); }
+.t-result { border-left-color: var(--ok); }
+.t-result .ev-title { color: var(--ok); }
+.t-finish { border-left-color: var(--ok); background: rgba(52, 211, 153, .07); }
+.t-finish .ev-title { color: var(--ok); }
+.t-error { border-left-color: var(--err); background: rgba(248, 113, 113, .07); }
+.t-error .ev-title { color: var(--err); }
 </style>

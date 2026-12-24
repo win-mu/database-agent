@@ -1,20 +1,27 @@
 <template>
   <div class="rc">
-    <div class="rc-tabs">
-      <span v-for="t in tabs" :key="t.key"
-            :class="{ on: tab === t.key }" @click="switchTab(t.key)">
-        {{ t.label }}
-      </span>
-    </div>
-    <div v-show="tab === 'table'" class="rc-body">
-      <table>
-        <tr><th v-for="c in columns" :key="c">{{ c }}</th></tr>
-        <tr v-for="(row, i) in rows" :key="i">
-          <td v-for="(cell, j) in row" :key="j">{{ cell }}</td>
-        </tr>
-      </table>
-    </div>
-    <div v-show="tab !== 'table'" ref="chartRef" class="rc-body rc-chart" />
+    <div v-if="!rows.length" class="empty rc-empty">查询成功，但没有返回数据行</div>
+    <template v-else>
+      <div class="rc-tabs">
+        <button v-for="t in tabs" :key="t.key" type="button"
+                class="rc-tab" :class="{ on: tab === t.key }" @click="switchTab(t.key)">
+          {{ t.label }}
+        </button>
+      </div>
+      <div v-show="tab === 'table'" class="rc-body tablewrap">
+        <table class="tbl">
+          <thead>
+            <tr><th v-for="c in columns" :key="c">{{ c }}</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="(row, i) in rows" :key="i">
+              <td v-for="(cell, j) in row" :key="j" :title="String(cell ?? '')">{{ cell }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-show="tab !== 'table'" ref="chartRef" class="rc-body rc-chart" />
+    </template>
   </div>
 </template>
 
@@ -38,6 +45,21 @@ const chartRef = ref(null)
 let chart = null
 const tab = ref('table')
 
+// ---- 图表配色（与全局暗色主题一致） ----
+const AXIS = '#8b91a5'
+const TEXT = '#e9ebf2'
+const SPLIT = 'rgba(255,255,255,.06)'
+const TOOLTIP_BG = '#1a1e2b'
+const PALETTE = ['#5b7cfa', '#34d399', '#fbbf24', '#f87171', '#a78bfa', '#22d3ee']
+const tooltipBase = {
+  backgroundColor: TOOLTIP_BG,
+  borderColor: 'rgba(255,255,255,.12)',
+  borderWidth: 1,
+  padding: [8, 12],
+  textStyle: { color: TEXT, fontSize: 12 },
+  extraCssText: 'border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.45);',
+}
+
 // ---- 列类型推断：数值列 / 类别列 ----
 const isNum = (v) => v !== null && v !== '' && !Number.isNaN(Number(v))
 const colTypes = computed(() =>
@@ -59,31 +81,64 @@ const defaultTab = computed(() => {
 
 function buildOption(type) {
   const cats = catIdx.value >= 0 ? catIdx.value : 0
-  const nums = numIdx.value >= 0 ? numIdx.value : (colTypes.value.findIndex((t) => t === 'num') , 0)
+  const nums = numIdx.value >= 0 ? numIdx.value : (colTypes.value.findIndex((t) => t === 'num'), 0)
   const labels = props.rows.map((r) => String(r[cats] ?? ''))
   const values = props.rows.map((r) => Number(r[nums]) || 0)
 
   if (type === 'pie') {
     return {
-      tooltip: { trigger: 'item' },
+      color: PALETTE,
+      tooltip: { ...tooltipBase, trigger: 'item' },
+      legend: {
+        type: 'scroll', bottom: 0, textStyle: { color: AXIS, fontSize: 11 },
+        pageTextStyle: { color: AXIS },
+      },
       series: [{
-        type: 'pie', radius: ['35%', '65%'],
+        type: 'pie', radius: ['36%', '64%'], center: ['50%', '44%'],
         data: labels.map((name, i) => ({ name, value: values[i] })),
-        label: { color: '#cbd5e1' },
+        label: { color: '#c8ccd8', fontSize: 11 },
+        labelLine: { lineStyle: { color: 'rgba(255,255,255,.2)' } },
+        itemStyle: { borderColor: '#151823', borderWidth: 2 },
       }],
     }
   }
   const seriesData = type === 'line'
-    ? { type: 'line', smooth: true, areaStyle: { opacity: 0.15 }, data: values }
-    : { type: 'bar', data: values, itemStyle: { color: '#38bdf8', borderRadius: [4, 4, 0, 0] } }
+    ? {
+        type: 'line', smooth: true, data: values,
+        symbol: 'circle', symbolSize: 6,
+        lineStyle: { color: '#8aa2ff', width: 2.5 },
+        itemStyle: { color: '#8aa2ff', borderColor: '#151823', borderWidth: 1 },
+        areaStyle: {
+          color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+            { offset: 0, color: 'rgba(138,162,255,.28)' },
+            { offset: 1, color: 'rgba(138,162,255,.02)' },
+          ]),
+        },
+      }
+    : {
+        type: 'bar', data: values, barMaxWidth: 34,
+        itemStyle: {
+          borderRadius: [6, 6, 0, 0],
+          color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+            { offset: 0, color: '#8aa2ff' },
+            { offset: 1, color: '#5b7cfa' },
+          ]),
+        },
+      }
   return {
-    tooltip: { trigger: 'axis' },
-    grid: { left: 50, right: 20, top: 30, bottom: 50 },
+    tooltip: { ...tooltipBase, trigger: 'axis', axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(255,255,255,.04)' } } },
+    grid: { left: 8, right: 14, top: 24, bottom: 8, containLabel: true },
     xAxis: {
       type: 'category', data: labels,
-      axisLabel: { color: '#94a3b8', rotate: labels.some((l) => l.length > 6) ? 30 : 0 },
+      axisLine: { lineStyle: { color: SPLIT } },
+      axisTick: { show: false },
+      axisLabel: { color: AXIS, fontSize: 11, rotate: labels.some((l) => l.length > 6) ? 30 : 0 },
     },
-    yAxis: { type: 'value', axisLabel: { color: '#94a3b8' }, splitLine: { lineStyle: { color: '#1e293b' } } },
+    yAxis: {
+      type: 'value',
+      axisLabel: { color: AXIS, fontSize: 11 },
+      splitLine: { lineStyle: { color: SPLIT } },
+    },
     series: [seriesData],
   }
 }
@@ -120,15 +175,42 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .rc { margin-top: 6px; }
-.rc-tabs { display: flex; gap: 4px; margin-bottom: 6px; }
-.rc-tabs span {
-  font-size: 12px; padding: 3px 10px; border-radius: 999px; cursor: pointer;
-  background: #1e293b; color: #94a3b8; border: 1px solid #334155;
+.rc-empty { padding: 18px 0 8px; }
+.rc-tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+.rc-tab {
+  font-size: 12px; padding: 5px 12px; border-radius: 999px; cursor: pointer;
+  background: rgba(255, 255, 255, .05); color: var(--muted);
+  border: 1px solid var(--line); transition: color .15s, background .15s, border-color .15s;
 }
-.rc-tabs span.on { background: #0ea5e9; color: #fff; border-color: #0ea5e9; }
-.rc-body { max-height: 320px; overflow: auto; }
-.rc-chart { height: 300px; max-height: 300px; }
-table { border-collapse: collapse; font-size: 13px; width: 100%; }
-th, td { border: 1px solid #334155; padding: 4px 10px; text-align: left; }
-th { background: #334155; position: sticky; top: 0; }
+.rc-tab:hover { color: var(--text); border-color: rgba(255, 255, 255, .22); }
+.rc-tab.on { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+
+.rc-body {
+  max-height: 340px; overflow: auto;
+  border: 1px solid var(--line); border-radius: 12px;
+  background: rgba(0, 0, 0, .16);
+}
+.rc-chart { height: 290px; max-height: none; border: none; background: transparent; overflow: hidden; }
+
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td {
+  border-bottom: 1px solid var(--line); padding: 8px 10px; text-align: left;
+  white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis;
+}
+th {
+  color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: 1px;
+  text-transform: uppercase; background: rgba(255, 255, 255, .035);
+  position: sticky; top: 0; z-index: 1;
+}
+td { color: #d5d9e4; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:hover td { background: rgba(255, 255, 255, .03); }
+
+@media (max-width: 880px) {
+  .rc-tabs { gap: 5px; margin-bottom: 8px; }
+  .rc-tab { font-size: 11.5px; padding: 5px 10px; }
+  .rc-body { max-height: 260px; }
+  .rc-chart { height: 220px; }
+  th, td { padding: 7px 9px; max-width: 220px; font-size: 12px; }
+}
 </style>

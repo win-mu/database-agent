@@ -10,13 +10,13 @@
         <span class="cm-arrow">{{ open ? '▲' : '▼' }}</span>
       </div>
       <div v-show="open" class="cm-collapse-body">
-        <EventCard v-for="(ev, i) in processEvents" :key="'p'+i"
+        <EventCard v-for="(ev, i) in processEvents" :key="'p' + i"
                    :ev="ev" :replay="replay" @confirm="$emit('confirm', ...arguments)" />
       </div>
     </div>
 
     <!-- 关键产出：SQL / 确认 / 结果 / 完成 / 错误 —— 始终可见 -->
-    <EventCard v-for="(ev, i) in keyEvents" :key="'k'+i"
+    <EventCard v-for="(ev, i) in keyEvents" :key="'k' + i"
                :ev="ev" :replay="replay" @confirm="$emit('confirm', ...arguments)" />
   </div>
 </template>
@@ -56,21 +56,22 @@ watch(() => props.replay, (v) => { if (v) open.value = true }, { immediate: true
 </script>
 
 <style scoped>
-.cm { display: flex; flex-direction: column; gap: 8px; }
+.cm { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .cm-collapse {
-  border: 1px dashed #334155; border-radius: 8px; background: #0f172a88;
-  overflow: hidden;
+  border: 1px dashed var(--line); border-radius: 14px;
+  background: rgba(255, 255, 255, .02); overflow: hidden;
 }
 .cm-collapse-head {
   display: flex; align-items: center; gap: 8px;
-  padding: 7px 12px; cursor: pointer; user-select: none;
-  font-size: 13px; color: #94a3b8;
+  padding: 9px 14px; cursor: pointer; user-select: none;
+  font-size: 12.5px; color: var(--muted);
+  transition: background .15s ease, color .15s ease;
 }
-.cm-collapse-head:hover { background: #1e293b; }
-.cm-collapse-title { flex: 1; }
-.cm-arrow { font-size: 10px; }
+.cm-collapse-head:hover { background: rgba(255, 255, 255, .04); color: var(--text); }
+.cm-collapse-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cm-arrow { font-size: 9px; opacity: .7; }
 .cm-collapse-body {
-  padding: 8px; display: flex; flex-direction: column; gap: 6px;
-  border-top: 1px solid #1e293b;
+  padding: 10px; display: flex; flex-direction: column; gap: 8px;
+  border-top: 1px solid var(--line);
 }
 </style>
