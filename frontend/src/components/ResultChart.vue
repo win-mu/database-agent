@@ -45,12 +45,12 @@ const chartRef = ref(null)
 let chart = null
 const tab = ref('table')
 
-// ---- 图表配色（与全局暗色主题一致） ----
-const AXIS = '#8b91a5'
-const TEXT = '#e9ebf2'
-const SPLIT = 'rgba(255,255,255,.06)'
-const TOOLTIP_BG = '#1a1e2b'
-const PALETTE = ['#5b7cfa', '#34d399', '#fbbf24', '#f87171', '#a78bfa', '#22d3ee']
+// ---- 图表配色（与全局暖金暗色主题一致） ----
+const AXIS = '#9e8a79'
+const TEXT = '#fff8ee'
+const SPLIT = 'rgba(251,191,36,.08)'
+const TOOLTIP_BG = '#1d1512'
+const PALETTE = ['#f59e0b', '#fb923c', '#34d399', '#fde68a', '#f87171', '#d97706']
 const tooltipBase = {
   backgroundColor: TOOLTIP_BG,
   borderColor: 'rgba(255,255,255,.12)',
@@ -98,7 +98,7 @@ function buildOption(type) {
         data: labels.map((name, i) => ({ name, value: values[i] })),
         label: { color: '#c8ccd8', fontSize: 11 },
         labelLine: { lineStyle: { color: 'rgba(255,255,255,.2)' } },
-        itemStyle: { borderColor: '#151823', borderWidth: 2 },
+        itemStyle: { borderColor: '#15100e', borderWidth: 2 },
       }],
     }
   }
@@ -106,12 +106,12 @@ function buildOption(type) {
     ? {
         type: 'line', smooth: true, data: values,
         symbol: 'circle', symbolSize: 6,
-        lineStyle: { color: '#8aa2ff', width: 2.5 },
-        itemStyle: { color: '#8aa2ff', borderColor: '#151823', borderWidth: 1 },
+        lineStyle: { color: '#fbbf24', width: 2.5 },
+        itemStyle: { color: '#fbbf24', borderColor: '#15100e', borderWidth: 1 },
         areaStyle: {
           color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-            { offset: 0, color: 'rgba(138,162,255,.28)' },
-            { offset: 1, color: 'rgba(138,162,255,.02)' },
+            { offset: 0, color: 'rgba(245,158,11,.28)' },
+            { offset: 1, color: 'rgba(245,158,11,.02)' },
           ]),
         },
       }
@@ -120,8 +120,8 @@ function buildOption(type) {
         itemStyle: {
           borderRadius: [6, 6, 0, 0],
           color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-            { offset: 0, color: '#8aa2ff' },
-            { offset: 1, color: '#5b7cfa' },
+            { offset: 0, color: '#fbbf24' },
+            { offset: 1, color: '#d97706' },
           ]),
         },
       }

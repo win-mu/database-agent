@@ -568,10 +568,10 @@ onMounted(async () => {
 .brand { display: flex; align-items: center; gap: 10px; padding: 6px 10px 16px; }
 .brand .logo {
   width: 30px; height: 30px; border-radius: 9px; flex: none;
-  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  background: linear-gradient(135deg, var(--accent), var(--accent-deep));
   display: flex; align-items: center; justify-content: center;
-  font-size: 15px; font-weight: 800; color: #fff;
-  box-shadow: 0 6px 16px rgba(91, 124, 250, .3);
+  font-size: 15px; font-weight: 800; color: #fffbeb;
+  box-shadow: 0 6px 16px rgba(245, 158, 11, .3);
 }
 .brand b { display: block; letter-spacing: 2px; font-size: 14.5px; font-weight: 700; line-height: 1.3; }
 .brand .dim { color: var(--muted); font-size: 10.5px; display: block; line-height: 1.4; letter-spacing: 2px; }
@@ -590,8 +590,8 @@ onMounted(async () => {
 }
 .nav-item:hover { background: rgba(255, 255, 255, .05); color: var(--text); }
 .nav-item.active {
-  color: #fff; font-weight: 600; letter-spacing: 2px;
-  background: linear-gradient(90deg, rgba(91, 124, 250, .22), rgba(91, 124, 250, .06));
+  color: #fef3c7; font-weight: 600; letter-spacing: 2px;
+  background: linear-gradient(90deg, rgba(245, 158, 11, .22), rgba(245, 158, 11, .05));
 }
 .nav-item.active::before {
   content: ""; position: absolute; left: 0; top: 22%; bottom: 22%; width: 3px;
@@ -643,10 +643,10 @@ onMounted(async () => {
 .chat-empty { max-width: 540px; margin: 8vh auto 0; text-align: center; padding: 0 8px; }
 .ce-logo {
   width: 52px; height: 52px; border-radius: 16px; margin: 0 auto 14px;
-  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  background: linear-gradient(135deg, var(--accent), var(--accent-deep));
   display: flex; align-items: center; justify-content: center;
-  font-weight: 800; font-size: 22px; color: #fff;
-  box-shadow: 0 10px 30px rgba(91, 124, 250, .3);
+  font-weight: 800; font-size: 22px; color: #fffbeb;
+  box-shadow: 0 10px 30px rgba(245, 158, 11, .28);
 }
 .ce-title { font-size: 18px; font-weight: 700; }
 .ce-sub { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
@@ -661,11 +661,11 @@ onMounted(async () => {
 .turn { margin-bottom: 18px; display: flex; flex-direction: column; gap: 8px; }
 .bubble-user {
   align-self: flex-end; max-width: 80%;
-  background: linear-gradient(135deg, rgba(91, 124, 250, .96), rgba(108, 132, 255, .88));
-  color: #fff; padding: 10px 15px;
+  background: linear-gradient(135deg, rgba(245, 158, 11, .94), rgba(217, 119, 6, .92));
+  color: #fffbeb; padding: 10px 15px;
   border-radius: 14px 14px 4px 14px;
   font-size: 14px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
-  box-shadow: 0 4px 16px rgba(91, 124, 250, .18);
+  box-shadow: 0 4px 16px rgba(217, 119, 6, .24);
 }
 .bubble-meta { opacity: .7; font-size: 11.5px; }
 .bubble-ai { align-self: stretch; max-width: 100%; min-width: 0; }
