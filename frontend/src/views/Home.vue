@@ -22,6 +22,11 @@
         <button class="nav-item" :class="{ active: tab === 'datasources' }" @click="switchDatasources">数据源</button>
       </div>
 
+      <div v-if="role === 'admin'" class="nav-group">
+        <div class="nav-group-label">管理</div>
+        <button class="nav-item" :class="{ active: tab === 'users' }" @click="tab = 'users'">账号管理</button>
+      </div>
+
       <a href="/portal" class="portal-back" title="返回工作台">
         <span aria-hidden="true">←</span><span>返回工作台</span>
       </a>
@@ -214,6 +219,11 @@
         </div>
       </section>
 
+      <!-- ===== 账号管理页（仅管理员） ===== -->
+      <section v-else-if="tab === 'users' && role === 'admin'" class="view body">
+        <AdminUsers :current-username="username" />
+      </section>
+
       <!-- ===== 数据源页 ===== -->
       <section v-else class="view body">
         <Datasources @changed="loadDatasources" />
@@ -274,6 +284,7 @@ import { goPortalLogin } from '../router'
 import ChatMessage from '../components/ChatMessage.vue'
 import Datasources from '../components/Datasources.vue'
 import CreateDb from '../components/CreateDb.vue'
+import AdminUsers from '../components/AdminUsers.vue'
 
 const router = useRouter()
 const username = localStorage.getItem('nl2sql_user') || 'admin'
@@ -297,6 +308,7 @@ const TAB_META = {
   ingest: { title: '一键建库', en: 'Ingest', tagline: '文本 → 提取表结构 → 确认建库，建好直接提问' },
   history: { title: '查询历史', en: 'History', tagline: '每一次提问与结果都可回看，管理员还能恢复已删除记录' },
   datasources: { title: '数据源', en: 'Datasources', tagline: '接入自己的 MySQL 库，密码加密存储、永不回显' },
+  users: { title: '账号管理', en: 'Users', tagline: '管理系统用户、角色权限、启停状态与密码重置' },
 }
 const meta = computed(() => TAB_META[tab.value] || TAB_META.query)
 const status = computed(() => {

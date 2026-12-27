@@ -126,7 +126,7 @@ def default_agent_factory():
     from src.config import DatabaseConfig
     from src.react_agent import DatabaseAgent
 
-    llm = HelloAgentsLLM()
+    llm = HelloAgentsLLM(temperature=float(os.getenv("LLM_TEMPERATURE", "0")))
     db_config = DatabaseConfig()
     if not db_config.validate():
         raise RuntimeError(
@@ -196,8 +196,10 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             logger.info("已播种 admin 账号: %s（口令来自 .env）", AUTH_USERNAME)
         app.state.history = HistoryStore(db_path)
         app.state.datasources = DatasourceStore(db_path)
-        # 注册限流状态（内存滑动窗口，重启清零）
+        # 注册与登录防爆破限流状态（内存滑动窗口，重启清零）
         app.state.reg_rate = {"ip": {}, "global": []}
+        app.state.login_fail = {}
+        app.state.login_fail_lock = threading.Lock()
         # 记录 .env 默认数据源配置——查询不指定数据源时回到它
         app.state.default_db_config = getattr(app.state.agent, "db_tool", None)
         if app.state.default_db_config is not None:
@@ -238,6 +240,20 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         password: str = Field(min_length=1, max_length=256)
         dbname: str = Field(min_length=1, max_length=128)
 
+    class AdminCreateUserReq(BaseModel):
+        username: str = Field(min_length=2, max_length=32)
+        password: str = Field(min_length=6, max_length=128)
+        role: str = Field(default="user")
+
+    class AdminRoleReq(BaseModel):
+        role: str
+
+    class AdminStatusReq(BaseModel):
+        disabled: bool
+
+    class AdminResetPwdReq(BaseModel):
+        new_password: str = Field(min_length=6, max_length=128)
+
     # ================= JWT =================
     def issue_token(username: str, role: str = "user") -> str:
         payload = {
@@ -248,7 +264,7 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         return pyjwt.encode(payload, JWT_SECRET, algorithm="HS256")
 
     def current_auth(request: Request) -> dict:
-        """鉴权依赖：Bearer JWT → {username, role}；失败 401"""
+        """鉴权依赖：Bearer JWT → 实时查库校验存在/未禁用/最新 role"""
         auth = request.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
             raise HTTPException(401, "未登录")
@@ -258,8 +274,13 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             raise HTTPException(401, "登录已过期")
         except Exception:
             raise HTTPException(401, "无效令牌")
-        return {"username": payload.get("sub", ""),
-                "role": payload.get("role", "user")}
+        sub = payload.get("sub", "")
+        status = app.state.users.get_status(sub)
+        if status is None:
+            raise HTTPException(401, "账号不存在或已失效")
+        if status.get("disabled"):
+            raise HTTPException(403, "账号已被禁用")
+        return {"username": status["username"], "role": status["role"]}
 
     def current_user(request: Request) -> str:
         """只要用户名的兼容依赖（日志用）"""
@@ -355,11 +376,58 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         logger.info("用户注册: %s ip=%s", req.username.strip(), ip)
         return {"ok": True, "username": req.username.strip()}
 
+    LOGIN_FAIL_WINDOW = 900
+    LOGIN_FAIL_MAX = 8
+
+    def _login_fail_key(ip: str, username: str) -> str:
+        return f"{ip}:{(username or '').strip().lower()}"
+
+    def _check_login_rate(key: str):
+        now = time.time()
+        cutoff = now - LOGIN_FAIL_WINDOW
+        with app.state.login_fail_lock:
+            store = app.state.login_fail
+            if len(store) > 2000:
+                expired_keys = [
+                    k for k, ts in store.items()
+                    if not ts or ts[-1] <= cutoff
+                ]
+                for k in expired_keys:
+                    store.pop(k, None)
+            recent = [t for t in store.get(key, []) if t > cutoff]
+            if recent:
+                store[key] = recent
+            else:
+                store.pop(key, None)
+            if len(recent) >= LOGIN_FAIL_MAX:
+                logger.warning("登录防爆破限流触发: %s", key)
+                raise HTTPException(429, "登录失败次数过多，请 15 分钟后再试")
+
+    def _record_login_fail(key: str):
+        now = time.time()
+        cutoff = now - LOGIN_FAIL_WINDOW
+        with app.state.login_fail_lock:
+            store = app.state.login_fail
+            recent = [t for t in store.get(key, []) if t > cutoff]
+            recent.append(now)
+            store[key] = recent
+
+    def _clear_login_fail(key: str):
+        with app.state.login_fail_lock:
+            app.state.login_fail.pop(key, None)
+
     @app.post("/api/auth/login")
-    def login(req: LoginReq):
+    def login(req: LoginReq, request: Request):
+        ip = _client_ip(request)
+        key = _login_fail_key(ip, req.username)
+        _check_login_rate(key)
         user = app.state.users.verify(req.username, req.password)
         if user is None:
+            _record_login_fail(key)
             raise HTTPException(401, "用户名或密码错误")
+        if user.get("disabled"):
+            raise HTTPException(403, "账号已被禁用")
+        _clear_login_fail(key)
         return {"access_token": issue_token(user["username"], user["role"]),
                 "token_type": "bearer", "role": user["role"],
                 "username": user["username"]}
@@ -454,9 +522,9 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
                             for ev in agent.run_stream(question):
                                 yield push(ev)
                 # 终态由 run_stream 保证（finish/error）
-            except Exception as e:
+            except Exception:
                 logger.exception("查询流异常")
-                yield push({"type": "error", "message": f"服务异常: {e}"})
+                yield push({"type": "error", "message": "查询服务异常，请稍后重试"})
             finally:
                 # 落历史 + 结构化日志：有事件就存（含客户端中途断开的部分记录）
                 if events:
@@ -631,9 +699,9 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             proposal = propose_schema(agent.llm, req.content)
         except ValueError as e:
             raise HTTPException(400, str(e))
-        except Exception as e:
+        except Exception:
             logger.exception("schema提案失败")
-            raise HTTPException(500, f"提案生成失败: {str(e)[:150]}")
+            raise HTTPException(500, "提案生成失败，请稍后重试")
         return {"proposal": proposal}
 
     @app.post("/api/schema/apply")
@@ -662,9 +730,9 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
                 for sql, params in build_ddl(db_name, clean):
                     cur.execute(sql, params)
             conn.commit()
-        except Exception as e:
+        except Exception:
             logger.exception("建库失败")
-            raise HTTPException(500, f"建库失败: {str(e)[:200]}")
+            raise HTTPException(500, "建库执行失败，请稍后重试")
         finally:
             if conn:
                 try:
@@ -686,10 +754,89 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         return {"ok": True, "datasource_id": ds_id, "dbname": db_name,
                 "tables": tables_n, "rows": rows_n}
 
+    # ================= Admin 账号管理 =================
+    @app.get("/api/admin/users")
+    def admin_list_users(admin: dict = Depends(require_admin)):
+        users = app.state.users.list_users()
+        q_counts = {}
+        ds_counts = {}
+        try:
+            with app.state.users._conn() as conn:
+                for uname, cnt in conn.execute(
+                    "SELECT username, COUNT(*) FROM query_history GROUP BY username"
+                ).fetchall():
+                    q_counts[uname] = cnt
+                for owner, cnt in conn.execute(
+                    "SELECT owner, COUNT(*) FROM datasources GROUP BY owner"
+                ).fetchall():
+                    ds_counts[owner] = cnt
+        except Exception:
+            logger.exception("统计账号查询数/数据源数失败")
+        for u in users:
+            u["query_count"] = q_counts.get(u["username"], 0)
+            u["datasource_count"] = ds_counts.get(u["username"], 0)
+        return {"items": users, "total": len(users)}
+
+    @app.post("/api/admin/users")
+    def admin_create_user(req: AdminCreateUserReq,
+                          admin: dict = Depends(require_admin)):
+        err = app.state.users.create_by_admin(req.username, req.password, req.role)
+        if err:
+            raise HTTPException(409 if err == "用户名已存在" else 400, err)
+        uname = req.username.strip()
+        logger.info("管理员创建账号: %s role=%s by %s", uname, req.role, admin["username"])
+        return {"ok": True, "username": uname, "role": req.role}
+
+    @app.patch("/api/admin/users/{username}/role")
+    def admin_set_role(username: str, req: AdminRoleReq,
+                       admin: dict = Depends(require_admin)):
+        if username.strip() == admin["username"]:
+            raise HTTPException(400, "不能修改自己的角色")
+        ok, msg = app.state.users.set_role(username, req.role)
+        if not ok:
+            raise HTTPException(404 if msg == "用户不存在" else 400, msg)
+        logger.info("管理员修改角色: %s -> %s by %s", username, req.role, admin["username"])
+        return {"ok": True, "message": msg}
+
+    @app.patch("/api/admin/users/{username}/status")
+    def admin_set_status(username: str, req: AdminStatusReq,
+                         admin: dict = Depends(require_admin)):
+        if username.strip() == admin["username"] and req.disabled:
+            raise HTTPException(400, "不能禁用当前登录的管理员账号")
+        ok, msg = app.state.users.set_disabled(username, req.disabled)
+        if not ok:
+            raise HTTPException(404 if msg == "用户不存在" else 400, msg)
+        logger.info("管理员变更状态: %s disabled=%s by %s",
+                    username, req.disabled, admin["username"])
+        return {"ok": True, "message": msg}
+
+    @app.post("/api/admin/users/{username}/reset-password")
+    def admin_reset_password(username: str, req: AdminResetPwdReq,
+                             admin: dict = Depends(require_admin)):
+        ok, msg = app.state.users.reset_password(username, req.new_password)
+        if not ok:
+            raise HTTPException(404 if msg == "用户不存在" else 400, msg)
+        logger.info("管理员重置密码: %s by %s", username, admin["username"])
+        return {"ok": True, "message": msg}
+
+    @app.delete("/api/admin/users/{username}")
+    def admin_delete_user(username: str,
+                          admin: dict = Depends(require_admin)):
+        if username.strip() == admin["username"]:
+            raise HTTPException(400, "不能删除当前登录的管理员账号")
+        ok, msg = app.state.users.delete_user(username)
+        if not ok:
+            raise HTTPException(404 if msg == "用户不存在" else 400, msg)
+        logger.info("管理员删除账号: %s by %s", username, admin["username"])
+        return {"ok": True, "message": msg}
+
     # ================= 静态资源（已构建的 Vue SPA） =================
     if HAS_SPA:
         app.mount("/assets", StaticFiles(directory=str(DIST / "assets")),
                   name="spa_assets")
+        # 根目录静态文件（public/ 产物如 nl2.jpg）；注册在路由之后，不影响 /api
+        app.mount("/", StaticFiles(directory=str(DIST), html=True),
+                  name="spa_static")
 
     return app
 

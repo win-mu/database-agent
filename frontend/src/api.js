@@ -35,4 +35,15 @@ api.interceptors.response.use(
   }
 )
 
+export const adminListUsers = () => api.get('/admin/users')
+export const adminCreateUser = (payload) => api.post('/admin/users', payload)
+export const adminUpdateUserRole = (username, role) =>
+  api.patch(`/admin/users/${encodeURIComponent(username)}/role`, { role })
+export const adminUpdateUserStatus = (username, disabled) =>
+  api.patch(`/admin/users/${encodeURIComponent(username)}/status`, { disabled })
+export const adminResetUserPassword = (username, new_password) =>
+  api.post(`/admin/users/${encodeURIComponent(username)}/reset-password`, { new_password })
+export const adminDeleteUser = (username) =>
+  api.delete(`/admin/users/${encodeURIComponent(username)}`)
+
 export default api
