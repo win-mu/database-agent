@@ -22,6 +22,10 @@
         <button class="nav-item" :class="{ active: tab === 'datasources' }" @click="switchDatasources">数据源</button>
       </div>
 
+      <a href="/portal" class="portal-back" title="返回工作台">
+        <span aria-hidden="true">←</span><span>返回工作台</span>
+      </a>
+
       <div class="side-user">
         <div class="who">
           <span class="avatar">{{ initial }}</span>
@@ -582,8 +586,16 @@ onMounted(async () => {
   border-radius: 3px; background: var(--accent);
 }
 
+.portal-back {
+  margin-top: auto; display: inline-flex; align-items: center; gap: 6px;
+  width: 100%; padding: 8px 14px; border-radius: 10px;
+  color: var(--muted); font-size: 12.5px; font-weight: 500; letter-spacing: .5px;
+  text-decoration: none; transition: color .15s ease, background .15s ease;
+}
+.portal-back:hover { background: rgba(255, 255, 255, .05); color: var(--text); }
+
 .side-user {
-  margin-top: auto; padding: 12px 6px 2px; border-top: 1px solid var(--line);
+  margin-top: 8px; padding: 12px 6px 2px; border-top: 1px solid var(--line);
   display: flex; flex-direction: column; gap: 8px;
 }
 .who { display: flex; align-items: center; gap: 8px; font-size: 13px; min-width: 0; }
@@ -751,6 +763,10 @@ onMounted(async () => {
   }
   .nav-item.active { letter-spacing: .5px; }
   .nav-item.active::before { top: auto; bottom: 2px; left: 25%; right: 25%; width: auto; height: 2px; }
+  .portal-back {
+    margin-top: 0; width: auto; flex: none; white-space: nowrap;
+    padding: 8px 10px; font-size: 12.5px; letter-spacing: 0;
+  }
   .side-user {
     margin: 0 0 0 auto; padding: 0 2px 0 8px; flex: none;
     border-top: none; border-left: 1px solid var(--line);
@@ -798,6 +814,7 @@ onMounted(async () => {
   .sidebar { gap: 2px; padding: 7px 8px; }
   .nav-item { padding: 8px 9px; font-size: 12.5px; letter-spacing: 0; }
   .nav-item.active { letter-spacing: 0; }
+  .portal-back { padding: 7px 8px; font-size: 12px; gap: 4px; }
   .who { display: none; }
   .side-user { padding: 0 0 0 6px; }
   .user-links .linkbtn { padding: 3px 4px; font-size: 11.5px; }
