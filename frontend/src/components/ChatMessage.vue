@@ -11,16 +11,16 @@
       </div>
       <div v-show="open" class="cm-collapse-body">
         <EventCard v-for="(ev, i) in processEvents" :key="'p' + i"
-                   :ev="ev" :replay="replay" @confirm="$emit('confirm', ...arguments)" />
+                   :ev="ev" :replay="replay" @confirm="(id, ok) => $emit('confirm', id, ok)" />
       </div>
     </div>
 
     <!-- 关键产出：SQL / 确认 / 结果 / 完成 / 错误 —— 始终可见 -->
     <EventCard v-for="(ev, i) in keyEvents" :key="'k' + i"
                :ev="ev" :replay="replay"
-               @confirm="$emit('confirm', ...arguments)"
-               @export-csv="$emit('export-csv', ...arguments)"
-               @feedback="$emit('feedback', ...arguments)" />
+               @confirm="(id, ok) => $emit('confirm', id, ok)"
+               @export-csv="(sql) => $emit('export-csv', sql)"
+               @feedback="(sql) => $emit('feedback', sql)" />
   </div>
 </template>
 
