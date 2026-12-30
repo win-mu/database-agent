@@ -470,22 +470,52 @@ class DatabaseAgent(ReActAgent):
 
     def _parse_output(self, text: str) -> Tuple[Optional[str], Optional[str]]:
         thought_match = re.search(
-            r"Thought:\s*(.*?)(?=\nAction:|\nFinish\[|$)", text, re.DOTALL
+            r"Thought:\s*(.*?)(?=\nAction:|\nFinish[\[\(【]|$)", text, re.DOTALL
         )
         action_match = re.search(r"Action:\s*(.*?)$", text, re.DOTALL)
         thought = thought_match.group(1).strip() if thought_match else None
         action = action_match.group(1).strip() if action_match else None
         if action is None:
             # 容错：模型常省略 "Action:" 前缀直接输出 Finish[...]
-            finish_match = re.search(r"(?:^|\n)\s*(Finish\[.*\])", text, re.DOTALL)
+            finish_match = re.search(r"(?:^|\n)\s*(Finish[\[\(【].*)", text, re.DOTALL)
             if finish_match:
                 action = finish_match.group(1).strip()
+        if action:
+            # 剥离模型偶发包裹的 Markdown 反引号或加粗符号
+            action = action.strip().strip("`").strip()
+            if action.startswith("**") and action.endswith("**") and len(action) > 4:
+                action = action[2:-2].strip()
         return thought, action
 
     def _parse_action(self, action_text: str) -> Tuple[Optional[str], Optional[str]]:
-        match = re.match(r"(\w+)\[(.*)\]", action_text, re.DOTALL)
-        return (match.group(1), match.group(2)) if match else (None, None)
+        s = (action_text or "").strip().strip("`").strip()
+        if s.startswith("**") and s.endswith("**") and len(s) > 4:
+            s = s[2:-2].strip()
+        # 1) 标准格式 ToolName[input]
+        m = re.match(r"(\w+)\s*\[(.*)\]", s, re.DOTALL)
+        if m:
+            return m.group(1), m.group(2)
+        # 2) 中文方括号 ToolName【input】
+        m = re.match(r"(\w+)\s*【(.*)】", s, re.DOTALL)
+        if m:
+            return m.group(1), m.group(2)
+        # 3) 函数调用括号 ToolName(input) / GetSchema()
+        m = re.match(r"(\w+)\s*\((.*)\)", s, re.DOTALL)
+        if m:
+            arg = m.group(2).strip()
+            if (arg.startswith('"') and arg.endswith('"')) or (arg.startswith("'") and arg.endswith("'")):
+                arg = arg[1:-1]
+            return m.group(1), arg
+        # 4) 裸无参工具名（如仅输出 GetSchema）
+        m = re.match(r"^(\w+)\s*$", s)
+        if m and m.group(1) in ("GetSchema", "GenerateSQL", "ExecuteQuery"):
+            return m.group(1), ""
+        return None, None
 
     def _parse_action_input(self, action_text: str) -> str:
-        match = re.match(r"\w+\[(.*)\]", action_text, re.DOTALL)
-        return match.group(1) if match else ""
+        s = (action_text or "").strip().strip("`").strip()
+        for pat in (r"\w+\s*\[(.*)\]", r"\w+\s*【(.*)】", r"\w+\s*\((.*)\)"):
+            m = re.match(pat, s, re.DOTALL)
+            if m:
+                return m.group(1)
+        return ""
