@@ -20,7 +20,8 @@
                :ev="ev" :replay="replay"
                @confirm="(id, ok) => $emit('confirm', id, ok)"
                @export-csv="(sql) => $emit('export-csv', sql)"
-               @feedback="(sql) => $emit('feedback', sql)" />
+               @feedback="(sql) => $emit('feedback', sql)"
+               @reply-option="(opt) => $emit('reply-option', opt)" />
   </div>
 </template>
 
@@ -32,7 +33,7 @@ const props = defineProps({
   events: { type: Array, required: true },
   replay: { type: Boolean, default: false },
 })
-defineEmits(['confirm', 'export-csv', 'feedback'])
+defineEmits(['confirm', 'export-csv', 'feedback', 'reply-option'])
 
 const PROCESS_TYPES = new Set(['step_start', 'step', 'tool', 'observation'])
 const open = ref(false)

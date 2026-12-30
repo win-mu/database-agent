@@ -11,6 +11,7 @@ import re
 import threading
 import time
 import uuid
+from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Tuple, Iterator, Any
 
 from hello_agents import ReActAgent, HelloAgentsLLM, Config, Message, ToolRegistry
@@ -30,14 +31,16 @@ DATABASE_AGENT_PROMPT = """你是一个专业的数据库查询助手。你可�
 Thought: 你的思考过程，分析用户需求并规划下一步行动。
 Action: 你决定采取的行动，必须是以下格式之一：
 - `{{tool_name}}[{{tool_input}}]` - 调用指定工具
+- `AskUser[澄清问题|选项1|选项2]` - 当表结构与用户问题存在明显歧义、缺少对应表/字段或口径不明确时，主动向用户反问并给出 2~4 个快捷选项（选项用 `|` 分隔，可省略）
 - `Finish[最终答案]` - 当你有足够信息给出最终答案时
 
 ## 使用指南
-1. 当用户提出查询需求时，首先使用 GetSchema 工具获取数据库表结构
-2. 使用 GenerateSQL 工具将自然语言转换为SQL语句
-3. 使用 ExecuteQuery 工具执行SQL并获取结果
-4. 若工具返回错误，请分析 Observation 中的原因，修正后重试
-5. 拿到足够信息后，用 Finish[最终答案] 给出完整回答
+1. 当前日期为 {today}（涉及“今年/去年/本月/最近N天”时以此为准，与数据库 CURDATE() 保持一致）
+2. 当用户提出查询需求时，首先使用 GetSchema 工具获取数据库表结构
+3. 若查完表结构发现库里没有直接对应的表/字段，或需求存在多种合理口径（如“支出”可能指员工薪资或项目预算），请立即使用 `AskUser[简明问题|候选口径1|候选口径2]` 向用户确认，切勿盲目猜测并反复执行空查询；若表结构已明确匹配（或用户刚在上下文中补充过），则直接查库回答，不要多余反问
+4. 使用 GenerateSQL 工具将自然语言转换为SQL语句，再用 ExecuteQuery 执行并获取结果
+5. 若工具返回错误，请分析 Observation 中的原因，修正后重试
+6. 拿到足够信息后，用 Finish[最终答案] 给出完整回答
 
 ## 当前任务
 **Question:** {question}
@@ -298,13 +301,15 @@ class DatabaseAgent(ReActAgent):
             # 1) 思考中信号（前端先转圈，再等 thought）
             yield {"type": "step_start", "step": current_step}
 
-            # 2) 构建提示词
+            # 2) 构建提示词（注入当前北京时间日期，避免模型误判今年/去年）
             tools_desc = self.tool_registry.get_tools_description()
             history_str = "\n".join(self.current_history)
+            today_str = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
             prompt = self.prompt_template.format(
                 tools=tools_desc,
                 question=input_text,
-                history=history_str
+                history=history_str,
+                today=today_str,
             )
 
             # 3) 调用LLM（失败→error终态，不让连接悬挂）
@@ -332,6 +337,28 @@ class DatabaseAgent(ReActAgent):
                 yield {
                     "type": "finish",
                     "answer": final_answer,
+                    "steps": current_step,
+                    "elapsed_ms": int((time.time() - start) * 1000),
+                }
+                return
+
+            # 5.5) AskUser 主动回问澄清（终态：等待用户在下一轮补充，不阻塞 SSE 线程）
+            if action and action.startswith("AskUser"):
+                raw_ask = self._parse_action_input(action).strip()
+                parts = [p.strip() for p in re.split(r"[|｜]", raw_ask) if p.strip()]
+                if not parts:
+                    obs = "AskUser[] 内容为空，请在方括号内写出向用户确认的问题（可用 | 附带快捷选项）。"
+                    self.current_history.append(f"Observation: {obs}")
+                    yield {"type": "observation", "name": "纠错", "output": obs}
+                    continue
+                ask_q = parts[0]
+                ask_opts = parts[1:5]
+                self.add_message(Message(input_text, "user"))
+                self.add_message(Message(ask_q, "assistant"))
+                yield {
+                    "type": "ask_user",
+                    "question": ask_q,
+                    "options": ask_opts,
                     "steps": current_step,
                     "elapsed_ms": int((time.time() - start) * 1000),
                 }
@@ -446,6 +473,8 @@ class DatabaseAgent(ReActAgent):
                 print(f"🧾 SQL: {ev['sql']}")
             elif etype == "finish":
                 final_answer = ev["answer"]
+            elif etype == "ask_user":
+                final_answer = ev["question"]
             elif etype == "error":
                 print(f"❌ {ev['message']}")
 
@@ -470,16 +499,16 @@ class DatabaseAgent(ReActAgent):
 
     def _parse_output(self, text: str) -> Tuple[Optional[str], Optional[str]]:
         thought_match = re.search(
-            r"Thought:\s*(.*?)(?=\nAction:|\nFinish[\[\(【]|$)", text, re.DOTALL
+            r"Thought:\s*(.*?)(?=\nAction:|\n(?:Finish|AskUser)[\[\(【]|$)", text, re.DOTALL
         )
         action_match = re.search(r"Action:\s*(.*?)$", text, re.DOTALL)
         thought = thought_match.group(1).strip() if thought_match else None
         action = action_match.group(1).strip() if action_match else None
         if action is None:
-            # 容错：模型常省略 "Action:" 前缀直接输出 Finish[...]
-            finish_match = re.search(r"(?:^|\n)\s*(Finish[\[\(【].*)", text, re.DOTALL)
-            if finish_match:
-                action = finish_match.group(1).strip()
+            # 容错：模型常省略 "Action:" 前缀直接输出 Finish[...] / AskUser[...]
+            direct_match = re.search(r"(?:^|\n)\s*((?:Finish|AskUser)[\[\(【].*)", text, re.DOTALL)
+            if direct_match:
+                action = direct_match.group(1).strip()
         if action:
             # 剥离模型偶发包裹的 Markdown 反引号或加粗符号
             action = action.strip().strip("`").strip()

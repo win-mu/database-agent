@@ -94,7 +94,8 @@
             </div>
             <div class="bubble-ai">
               <ChatMessage :events="m.events" @confirm="doConfirm"
-                           @export-csv="doExportCsv" @feedback="(sql) => doFeedback(m.question, sql)" />
+                           @export-csv="doExportCsv" @feedback="(sql) => doFeedback(m.question, sql)"
+                           @reply-option="quickReply" />
             </div>
           </div>
 
@@ -104,7 +105,8 @@
             <div class="bubble-ai">
               <div v-if="!pending.events.length" class="thinking"><i></i><i></i><i></i></div>
               <ChatMessage v-else :events="pending.events" @confirm="doConfirm"
-                           @export-csv="doExportCsv" @feedback="(sql) => doFeedback(pending.question, sql)" />
+                           @export-csv="doExportCsv" @feedback="(sql) => doFeedback(pending.question, sql)"
+                           @reply-option="quickReply" />
             </div>
           </div>
         </div>
@@ -347,7 +349,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import api from '../api'
@@ -377,7 +379,12 @@ function syncMobileState() {
 onMounted(() => window.addEventListener('resize', syncMobileState))
 onUnmounted(() => window.removeEventListener('resize', syncMobileState))
 const question = ref('')
+const DS_STORAGE_KEY = 'nl2sql_last_ds_id'
 const datasourceId = ref(null)
+watch(datasourceId, (val) => {
+  if (val == null || val === '') localStorage.removeItem(DS_STORAGE_KEY)
+  else localStorage.setItem(DS_STORAGE_KEY, String(val))
+})
 const dsOptions = ref([])
 const running = ref(false)
 const messages = ref([])          // 已完成的轮次
@@ -517,11 +524,24 @@ async function doFeedback(q, sql) {
   } catch { /* 拦截器已提示 */ }
 }
 
+function quickReply(opt) {
+  if (running.value || !opt) return
+  question.value = opt
+  run()
+}
+
 // ---- 数据源选项 ----
 async function loadDatasources() {
   try {
     const { data } = await api.get('/datasources')
-    dsOptions.value = data.items
+    dsOptions.value = data.items || []
+    if (datasourceId.value == null) {
+      const saved = localStorage.getItem(DS_STORAGE_KEY)
+      if (saved) {
+        const hit = dsOptions.value.find((d) => String(d.id) === saved)
+        if (hit) datasourceId.value = hit.id
+      }
+    }
   } catch { /* 拦截器已提示 */ }
 }
 

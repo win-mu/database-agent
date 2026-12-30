@@ -578,11 +578,18 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
                     try:
                         finish = next((e for e in reversed(events)
                                        if e.get("type") == "finish"), None)
+                        ask_ev = next((e for e in reversed(events)
+                                       if e.get("type") == "ask_user"), None)
                         sql_ev = next((e for e in events
                                        if e.get("type") == "sql"), None)
                         res_ev = next((e for e in events
                                        if e.get("type") == "result"), None)
-                        if conv_id and sql_ev and sql_ev.get("sql"):
+                        ctx_note = (
+                            sql_ev.get("sql")
+                            if (sql_ev and sql_ev.get("sql"))
+                            else (f"[模型反问等待补充] {ask_ev.get('question')}" if ask_ev else None)
+                        )
+                        if conv_id and ctx_note:
                             with app.state.conv_ctx_lock:
                                 key = (username, conv_id)
                                 buf = app.state.conv_ctx.get(key)
@@ -591,17 +598,18 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
                                     app.state.conv_ctx[key] = buf
                                 else:
                                     app.state.conv_ctx.move_to_end(key)
-                                buf.append((question, sql_ev.get("sql")))
+                                buf.append((question, ctx_note))
                                 if len(buf) > 5:
                                     del buf[:-5]
                                 while len(app.state.conv_ctx) > 500:
                                     app.state.conv_ctx.popitem(last=False)
+                        terminal = finish or ask_ev
                         store.save(
                             question=question,
-                            answer=finish.get("answer") if finish else None,
-                            status="success" if finish else "error",
-                            steps=finish.get("steps") if finish else None,
-                            elapsed_ms=finish.get("elapsed_ms") if finish else None,
+                            answer=(finish.get("answer") if finish else (ask_ev.get("question") if ask_ev else None)),
+                            status="success" if terminal else "error",
+                            steps=terminal.get("steps") if terminal else None,
+                            elapsed_ms=terminal.get("elapsed_ms") if terminal else None,
                             sql=sql_ev.get("sql") if sql_ev else None,
                             row_count=res_ev.get("row_count") if res_ev else None,
                             events=events,

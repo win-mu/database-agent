@@ -52,6 +52,22 @@
       <ResultChart :columns="ev.columns" :rows="ev.rows" />
     </template>
 
+    <template v-else-if="ev.type === 'ask_user'">
+      <div class="ev-title">💬 需要您补充说明 · {{ ev.steps }} 步</div>
+      <div class="ev-body answer">{{ ev.question }}</div>
+      <div v-if="!replay && ev.options?.length" class="ask-opts">
+        <button
+          v-for="(opt, idx) in ev.options"
+          :key="idx"
+          type="button"
+          class="ask-opt-btn"
+          @click="$emit('reply-option', opt)"
+        >{{ opt }}</button>
+      </div>
+      <div v-if="!replay" class="ask-hint">点击上方快捷选项，或直接在底部输入框补充说明继续查询</div>
+      <div v-else class="ev-body muted replay-note">（历史回放 · 无需操作）</div>
+    </template>
+
     <template v-else-if="ev.type === 'finish'">
       <div class="ev-title">✅ 完成 · {{ ev.steps }} 步 · {{ (ev.elapsed_ms / 1000).toFixed(1) }}s</div>
       <div class="ev-body answer">{{ ev.answer }}</div>
@@ -72,7 +88,7 @@ defineProps({
   // 历史回放时不显示确认按钮（令牌已失效）
   replay: { type: Boolean, default: false },
 })
-defineEmits(['confirm', 'export-csv', 'feedback'])
+defineEmits(['confirm', 'export-csv', 'feedback', 'reply-option'])
 </script>
 
 <style scoped>
@@ -128,6 +144,19 @@ defineEmits(['confirm', 'export-csv', 'feedback'])
 .t-result .ev-title { color: var(--ok); }
 .t-finish { border-left-color: var(--ok); background: rgba(52, 211, 153, .07); }
 .t-finish .ev-title { color: var(--ok); }
+.t-ask_user { border-left-color: var(--accent, #f59e0b); background: rgba(245, 158, 11, .08); }
+.t-ask_user .ev-title { color: #fbbf24; }
+.ask-opts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.ask-opt-btn {
+  padding: 6px 12px; border-radius: 999px; font-size: 12.5px; cursor: pointer;
+  border: 1px solid rgba(245, 158, 11, .45);
+  background: rgba(245, 158, 11, .14); color: #fef3c7;
+  transition: all .15s ease; touch-action: manipulation; min-height: 34px;
+}
+.ask-opt-btn:hover {
+  background: rgba(245, 158, 11, .28); border-color: #fbbf24; color: #fff;
+}
+.ask-hint { margin-top: 8px; font-size: 11.5px; color: var(--muted); }
 .t-error { border-left-color: var(--err); background: rgba(248, 113, 113, .07); }
 .t-error .ev-title { color: var(--err); }
 </style>
