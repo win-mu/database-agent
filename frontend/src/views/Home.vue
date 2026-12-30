@@ -119,10 +119,12 @@
                            :label="`${d.name}（${d.host}/${d.dbname}）`" :value="d.id" />
               </el-select>
               <button type="button" class="btn sm" @click="schemaOpen = true">🗂️ 表结构</button>
+              <button type="button" class="btn sm" @click="semanticOpen = true">📚 语义/收藏</button>
               <button v-if="messages.length" type="button" class="btn sm" @click="resetConversation">✨ 新对话</button>
               <span class="dshint">支持多轮追问 · 切换数据源自动重读表结构</span>
             </div>
             <SchemaDrawer v-model="schemaOpen" :datasource-id="datasourceId" @insert="insertSchemaToken" />
+            <SemanticDrawer v-model="semanticOpen" :datasource-id="datasourceId" @use-query="(q) => (question = q)" />
             <div class="composer-input">
               <el-input v-model="question" type="textarea" :rows="2" resize="none"
                         class="q-input" placeholder="输入问题，Enter 发送 · Shift+Enter 换行"
@@ -355,6 +357,7 @@ import Datasources from '../components/Datasources.vue'
 import CreateDb from '../components/CreateDb.vue'
 import AdminUsers from '../components/AdminUsers.vue'
 import SchemaDrawer from '../components/SchemaDrawer.vue'
+import SemanticDrawer from '../components/SemanticDrawer.vue'
 import { exportQueryCsv, submitQueryFeedback } from '../api'
 
 const router = useRouter()
@@ -365,6 +368,7 @@ const initial = (username || 'U').slice(0, 1).toUpperCase()
 const tab = ref('query')
 const accountSheet = ref(false)
 const schemaOpen = ref(false)
+const semanticOpen = ref(false)
 const conversationId = ref('c_' + Math.random().toString(36).slice(2, 12))
 const isMobile = ref(typeof window !== 'undefined' ? window.innerWidth <= 768 : false)
 function syncMobileState() {
