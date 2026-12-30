@@ -14,12 +14,20 @@ venv/
 *.log
 *.db
 *.rdb
+tmp*.db
+_tmp_*
+_write_probe.txt
+_old_login_backup.html
 logs/
 history.db
 chroma_db/
 
 # 其他项目（实习平台在独立目录，不进本仓库）
 shixi/
+data-gym-cache/
+eval/
+frontend/Microsoft/
+portal_login.html
 
 # 前端
 frontend/node_modules/
