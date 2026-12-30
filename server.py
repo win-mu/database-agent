@@ -645,8 +645,16 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
 
     @app.get("/api/datasources")
     def datasource_list(auth: dict = Depends(current_auth)):
-        # ★密码永不回显：列表只含掩码占位
-        return {"items": app.state.datasources.list(owner=_ds_scope(auth))}
+        from src.duckdb_tool import USER_DUCKDB_QUOTA_BYTES, ADMIN_DUCKDB_QUOTA_BYTES
+        # ★密码永不回显：列表只含掩码占位；附带当前账号 DuckDB 空间配额
+        role = auth.get("role", "user")
+        quota = ADMIN_DUCKDB_QUOTA_BYTES if role == "admin" else USER_DUCKDB_QUOTA_BYTES
+        used = app.state.datasources.user_disk_bytes(auth["username"])
+        return {
+            "items": app.state.datasources.list(owner=_ds_scope(auth)),
+            "used_bytes": used,
+            "quota_bytes": quota,
+        }
 
     @app.post("/api/datasources")
     def datasource_create(req: DatasourceReq, auth: dict = Depends(current_auth)):
@@ -1126,27 +1134,72 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         app.state.datasources.record_test(ds_id, True, f"CSV 建库成功，1 张表 / {rows_n} 行")
         return {"ok": True, "datasource_id": ds_id, "dbname": db_name, "rows": rows_n}
 
+    class ExtendRequestReq(BaseModel):
+        reason: str = Field(min_length=2, max_length=120)
+
+    class ExtendReviewReq(BaseModel):
+        approve: bool
+        days: int = Field(default=30, ge=1, le=365)
+
+    @app.post("/api/datasources/{ds_id}/extend-request")
+    def datasource_extend_request(ds_id: int, req: ExtendRequestReq,
+                                  auth: dict = Depends(current_auth)):
+        """普通用户/演示账号为自己上传的 DuckDB 库申请延期保存（需管理员审批）"""
+        ok = app.state.datasources.request_extend(ds_id, auth["username"], req.reason)
+        if not ok:
+            raise HTTPException(404, "仅可对自己名下的上传文件库申请延期")
+        logger.info("延期申请: ds_id=%s by %s reason=%s", ds_id, auth["username"], req.reason[:40])
+        return {"ok": True, "extend_status": "pending"}
+
+    @app.post("/api/datasources/{ds_id}/extend-review")
+    def datasource_extend_review(ds_id: int, req: ExtendReviewReq,
+                                 auth: dict = Depends(current_auth)):
+        """管理员审批延期保存申请（同意则顺延指定天数，默认 +30 天）"""
+        if auth.get("role") != "admin":
+            raise HTTPException(403, "仅管理员可审批延期申请")
+        res = app.state.datasources.review_extend(ds_id, req.approve, req.days)
+        if res is None:
+            raise HTTPException(404, "目标上传库不存在")
+        logger.info("延期审批: ds_id=%s approve=%s days=%s by %s",
+                    ds_id, req.approve, req.days, auth["username"])
+        return {"ok": True, **res}
+
     @app.post("/api/duckdb/upload")
     async def upload_duckdb_file(
         file: UploadFile = File(...),
         name: str = Form(default=""),
         auth: dict = Depends(current_auth),
     ):
-        """嵌入式 DuckDB：上传 .xlsx / .csv 零建库即传即查（含防刷限流、单人配额、全站磁盘封顶）"""
+        """嵌入式 DuckDB：上传 .xlsx / .csv 零建库即传即查（单账号 10MB 配额、默认保存 30 天、防刷限流）"""
         from src.duckdb_tool import (
             import_file_to_duckdb,
             duckdb_total_disk_bytes,
             MAX_GLOBAL_DUCKDB_BYTES,
+            USER_DUCKDB_QUOTA_BYTES,
+            ADMIN_DUCKDB_QUOTA_BYTES,
         )
 
         username = auth["username"]
         role = auth.get("role", "user")
 
-        # 1) 全站磁盘总配额保护（默认 200 MB，防云服磁盘撑爆）
+        # 先清理过期库释放空间
+        app.state.datasources.purge_expired()
+
+        # 1) 全站磁盘总配额保护（200 MB，防云服磁盘撑爆）
         if duckdb_total_disk_bytes() >= MAX_GLOBAL_DUCKDB_BYTES:
             raise HTTPException(507, "服务器临时文件分析存储空间已满，请联系管理员清理")
 
-        # 2) 单用户保留的 DuckDB 数据源数量配额
+        # 2) 单用户总空间配额（普通/demo 每人 10 MB，admin 100 MB）
+        user_quota = ADMIN_DUCKDB_QUOTA_BYTES if role == "admin" else USER_DUCKDB_QUOTA_BYTES
+        used_bytes = app.state.datasources.user_disk_bytes(username)
+        if used_bytes >= user_quota:
+            raise HTTPException(
+                400,
+                f"您的上传存储空间已满（已用 {used_bytes/1024/1024:.1f}MB / 上限 {user_quota/1024/1024:.0f}MB），"
+                f"请先在「数据源」页删除旧文件后再上传",
+            )
+
+        # 3) 单用户保留的 DuckDB 数据源数量配额
         max_keep = 20 if role == "admin" else (2 if role == "demo" else 3)
         cur_cnt = app.state.datasources.count_by_owner(username, host="duckdb")
         if cur_cnt >= max_keep:
@@ -1156,7 +1209,7 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
                 f"请先在「数据源」页面删除旧文件后再上传",
             )
 
-        # 3) 滑动窗口频次限流（防脚本短时间高频上传刷 CPU）
+        # 4) 滑动窗口频次限流（防脚本短时间高频上传刷 CPU）
         max_per_hour = 60 if role == "admin" else 5
         now_ts = time.time()
         with app.state.duck_upload_lock:
@@ -1173,7 +1226,7 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         fname = file.filename or "upload.csv"
         try:
             db_path, tables_meta, total_rows = import_file_to_duckdb(
-                raw, fname, owner=auth["username"]
+                raw, fname, owner=username
             )
         except ValueError as e:
             raise HTTPException(400, str(e))
@@ -1181,6 +1234,19 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             logger.exception("DuckDB 导入失败")
             raise HTTPException(500, f"文件解析失败: {e}")
 
+        actual_size = os.path.getsize(db_path) if os.path.exists(db_path) else len(raw)
+        if used_bytes + actual_size > user_quota:
+            try:
+                Path(db_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise HTTPException(
+                400,
+                f"导入后将超出单账号 {user_quota/1024/1024:.0f}MB 空间配额（已用 {used_bytes/1024/1024:.1f}MB，"
+                f"本次 {actual_size/1024/1024:.1f}MB），请删除旧库或精简文件后重试",
+            )
+
+        expires_at = (datetime.now() + timedelta(days=30)).isoformat(timespec="seconds")
         ds_name = (name or "").strip()[:40] or f"DuckDB·{Path(fname).stem[:24]}"
         ds_id = app.state.datasources.create(
             name=ds_name,
@@ -1189,19 +1255,23 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             username="duckdb",
             password="",
             dbname=db_path,
-            owner=auth["username"],
+            owner=username,
+            size_bytes=actual_size,
+            expires_at=expires_at,
         )
         t_names = ", ".join(t["name"] for t in tables_meta[:4])
-        msg = f"DuckDB 导入成功：{len(tables_meta)} 张表 ({t_names}) / 共 {total_rows} 行"
+        msg = f"DuckDB 导入成功：{len(tables_meta)} 张表 ({t_names}) / {total_rows} 行 / 保存至 {expires_at[:10]}"
         app.state.datasources.record_test(ds_id, True, msg)
-        logger.info("DuckDB 上传建库: id=%s name=%s tables=%d rows=%d by %s",
-                    ds_id, ds_name, len(tables_meta), total_rows, auth["username"])
+        logger.info("DuckDB 上传建库: id=%s name=%s size=%dB tables=%d rows=%d expires=%s by %s",
+                    ds_id, ds_name, actual_size, len(tables_meta), total_rows, expires_at, username)
         return {
             "ok": True,
             "datasource_id": ds_id,
             "name": ds_name,
             "tables": tables_meta,
             "total_rows": total_rows,
+            "size_bytes": actual_size,
+            "expires_at": expires_at,
             "message": msg,
         }
 

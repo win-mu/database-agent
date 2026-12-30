@@ -56,11 +56,19 @@ class DatasourceStore:
                     created_at TEXT NOT NULL
                 )
             """)
-            # 旧库迁移：属主列（旧行归 admin）
+            # 旧库平滑迁移：属主列、DuckDB 大小、30天有效期、延期审批字段
             cols = {r[1] for r in conn.execute("PRAGMA table_info(datasources)")}
-            if "owner" not in cols:
-                conn.execute(
-                    "ALTER TABLE datasources ADD COLUMN owner TEXT DEFAULT 'admin'")
+            migrations = [
+                ("owner", "ALTER TABLE datasources ADD COLUMN owner TEXT DEFAULT 'admin'"),
+                ("size_bytes", "ALTER TABLE datasources ADD COLUMN size_bytes INTEGER DEFAULT 0"),
+                ("expires_at", "ALTER TABLE datasources ADD COLUMN expires_at TEXT"),
+                ("extend_status", "ALTER TABLE datasources ADD COLUMN extend_status TEXT DEFAULT ''"),
+                ("extend_reason", "ALTER TABLE datasources ADD COLUMN extend_reason TEXT DEFAULT ''"),
+                ("extend_requested_at", "ALTER TABLE datasources ADD COLUMN extend_requested_at TEXT DEFAULT ''"),
+            ]
+            for col_name, ddl in migrations:
+                if col_name not in cols:
+                    conn.execute(ddl)
 
     # ---------- 加解密 ----------
     @staticmethod
@@ -76,37 +84,121 @@ class DatasourceStore:
 
     # ---------- CRUD ----------
     def create(self, name: str, host: str, port: int, username: str,
-               password: str, dbname: str, owner: str = "admin") -> int:
+               password: str, dbname: str, owner: str = "admin",
+               size_bytes: int = 0, expires_at: Optional[str] = None) -> int:
         with self._conn() as conn:
             cur = conn.execute(
                 "INSERT INTO datasources "
-                "(name, host, port, username, password_enc, dbname, owner, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?)",
+                "(name, host, port, username, password_enc, dbname, owner, "
+                "size_bytes, expires_at, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (name, host, int(port), username, self.encrypt(password),
-                 dbname, owner, datetime.now().isoformat(timespec="seconds")))
+                 dbname, owner, int(size_bytes or 0), expires_at,
+                 datetime.now().isoformat(timespec="seconds")))
             return cur.lastrowid
 
     PUBLIC_OWNER = "__public__"
 
+    def purge_expired(self) -> int:
+        """自动清理已超过保存期的 DuckDB 文件及记录"""
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        removed = 0
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT id, dbname FROM datasources "
+                "WHERE host='duckdb' AND expires_at IS NOT NULL AND expires_at < ?",
+                (now_iso,)).fetchall()
+            for ds_id, db_path in rows:
+                conn.execute("DELETE FROM datasources WHERE id=?", (ds_id,))
+                if db_path:
+                    try:
+                        p = Path(db_path)
+                        if p.exists() and p.suffix == ".duckdb":
+                            p.unlink()
+                    except OSError:
+                        pass
+                removed += 1
+        return removed
+
+    def user_disk_bytes(self, owner: str) -> int:
+        """统计某用户当前所有 DuckDB 库总磁盘占用（优先取真实文件大小，回退 size_bytes）"""
+        total = 0
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT dbname, size_bytes FROM datasources WHERE owner=? AND host='duckdb'",
+                (owner,)).fetchall()
+        for db_path, sz in rows:
+            if db_path and os.path.exists(db_path):
+                try:
+                    total += os.path.getsize(db_path)
+                    continue
+                except OSError:
+                    pass
+            total += int(sz or 0)
+        return total
+
+    def request_extend(self, ds_id: int, owner: str, reason: str) -> bool:
+        """用户为自己的 DuckDB 库发起延期保存申请"""
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE datasources SET extend_status='pending', extend_reason=?, extend_requested_at=? "
+                "WHERE id=? AND owner=? AND host='duckdb'",
+                ((reason or "").strip()[:120], now_iso, ds_id, owner))
+            return cur.rowcount > 0
+
+    def review_extend(self, ds_id: int, approve: bool, days: int = 30) -> Optional[dict]:
+        """管理员审批延期保存申请：同意则在较晚的到期日基础上顺延 days 天"""
+        from datetime import timedelta
+
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT id, host, expires_at FROM datasources WHERE id=?", (ds_id,)
+            ).fetchone()
+            if not row or row[1] != "duckdb":
+                return None
+            now = datetime.now()
+            new_exp = row[2]
+            if approve:
+                base = now
+                if row[2]:
+                    try:
+                        cur_exp = datetime.fromisoformat(row[2])
+                        if cur_exp > now:
+                            base = cur_exp
+                    except ValueError:
+                        pass
+                new_exp = (base + timedelta(days=max(1, min(int(days), 365)))).isoformat(timespec="seconds")
+                conn.execute(
+                    "UPDATE datasources SET expires_at=?, extend_status='approved' WHERE id=?",
+                    (new_exp, ds_id))
+            else:
+                conn.execute(
+                    "UPDATE datasources SET extend_status='rejected' WHERE id=?",
+                    (ds_id,))
+        return {"id": ds_id, "approved": approve, "expires_at": new_exp}
+
     def list(self, owner: Optional[str] = None) -> List[dict]:
         """列表：★密码永不回显（只给掩码占位，前端也不该拿到密文）。
         owner 给定返回该用户的 + 全员公共只读体验库；None（admin 语义）返回全部。"""
+        self.purge_expired()
+        fields = (
+            "id, name, host, port, username, dbname, owner, "
+            "last_test_ok, last_test_msg, last_test_at, created_at, "
+            "size_bytes, expires_at, extend_status, extend_reason, extend_requested_at"
+        )
         with self._conn() as conn:
             if owner is None:
                 rows = conn.execute(
-                    "SELECT id, name, host, port, username, dbname, owner, "
-                    "last_test_ok, last_test_msg, last_test_at, created_at "
-                    "FROM datasources ORDER BY CASE WHEN owner=? THEN 0 ELSE 1 END, id DESC",
+                    f"SELECT {fields} FROM datasources "
+                    "ORDER BY CASE WHEN extend_status='pending' THEN 0 WHEN owner=? THEN 1 ELSE 2 END, id DESC",
                     (self.PUBLIC_OWNER,)).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id, name, host, port, username, dbname, owner, "
-                    "last_test_ok, last_test_msg, last_test_at, created_at "
-                    "FROM datasources WHERE owner=? OR owner=? "
+                    f"SELECT {fields} FROM datasources WHERE owner=? OR owner=? "
                     "ORDER BY CASE WHEN owner=? THEN 0 ELSE 1 END, id DESC",
                     (owner, self.PUBLIC_OWNER, self.PUBLIC_OWNER)).fetchall()
-        cols = ["id", "name", "host", "port", "username", "dbname", "owner",
-                "last_test_ok", "last_test_msg", "last_test_at", "created_at"]
+        cols = [c.strip() for c in fields.split(",")]
         items = []
         for r in rows:
             d = dict(zip(cols, r))

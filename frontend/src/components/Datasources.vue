@@ -6,8 +6,13 @@
         <button class="btn primary sm" @click="openForm">+ 添加数据源</button>
       </div>
       <p class="hint tip">
-        没有公网 MySQL？① 对话页直接可用<b>默认库</b>与<b>🌟 公共只读体验库</b>；② 点对话页<b>「🦆 传 Excel/CSV 直查」</b>秒级分析本地表格（每人最多保留 3 个、每小时限 5 次）；③ 如需连接本机 MySQL，可通过 cpolar / ngrok / frp 内网穿透后填入公网地址（建议只读账号）。
+        没有公网 MySQL？① 对话页直接可用<b>默认库</b>与<b>🌟 公共只读体验库</b>；② 点对话页<b>「🦆 传 Excel/CSV 直查」</b>秒级分析本地表格（每账号限 {{ quotaMb }}MB / 默认保存 30 天，到期可申请延期）；③ 如需连接本机 MySQL，可通过 cpolar / ngrok / frp 内网穿透后填入公网地址。
       </p>
+      <div class="quota-bar">
+        <span>🦆 个人上传空间：<b>{{ usedMb }} MB</b> / {{ quotaMb }} MB</span>
+        <div class="quota-track"><i :style="{ width: quotaPct + '%' }"></i></div>
+        <span class="muted">上传库默认保存 30 天，到期自动清理</span>
+      </div>
 
       <div v-if="loading" class="empty">加载中…</div>
       <div v-else-if="!items.length" class="empty">还没有接入数据源，点右上角「+ 添加数据源」</div>
@@ -17,7 +22,7 @@
           <table class="tbl">
             <thead>
               <tr>
-                <th>名称</th><th>地址</th><th>用户</th><th>数据库</th><th>密码</th><th>最近测试</th>
+                <th>名称</th><th v-if="isAdmin">归属</th><th>地址 / 引擎</th><th>数据库 / 大小</th><th>有效期 / 状态</th>
                 <th style="text-align: right">操作</th>
               </tr>
             </thead>
@@ -27,12 +32,22 @@
                   {{ row.name }}
                   <span v-if="row.is_public" class="badge ok" style="margin-left:6px">公共只读</span>
                 </td>
-                <td class="mono">{{ row.host === 'duckdb' ? 'DuckDB 本地文件' : `${row.host}:${row.port}` }}</td>
-                <td>{{ row.username }}</td>
-                <td class="mono">{{ row.dbname }}</td>
-                <td class="mono muted">****</td>
+                <td v-if="isAdmin" class="mono">{{ row.is_public ? '公共' : row.owner }}</td>
+                <td class="mono">{{ row.host === 'duckdb' ? 'DuckDB 文件' : `${row.host}:${row.port}` }}</td>
+                <td class="mono">
+                  {{ row.host === 'duckdb' ? formatSize(row.size_bytes) : row.dbname }}
+                </td>
                 <td>
-                  <template v-if="row.last_test_ok != null">
+                  <template v-if="row.host === 'duckdb'">
+                    <span class="badge info">{{ row.expires_at ? `至 ${row.expires_at.slice(0, 10)}` : '长期' }}</span>
+                    <span v-if="row.extend_status === 'pending'" class="badge warn" style="margin-left:6px" :title="row.extend_reason">延期审核中</span>
+                    <span v-else-if="row.extend_status === 'approved'" class="badge ok" style="margin-left:6px">已延期</span>
+                    <span v-else-if="row.extend_status === 'rejected'" class="badge err" style="margin-left:6px">延期已拒</span>
+                    <div v-if="isAdmin && row.extend_status === 'pending' && row.extend_reason" class="testmsg" style="margin-left:0;margin-top:3px">
+                      申请理由：{{ row.extend_reason }}
+                    </div>
+                  </template>
+                  <template v-else-if="row.last_test_ok != null">
                     <span class="badge" :class="row.last_test_ok ? 'ok' : 'err'">
                       {{ row.last_test_ok ? '连通' : '失败' }}
                     </span>
@@ -44,6 +59,12 @@
                   <button class="linkbtn" :disabled="testingId === row.id" @click="testOne(row)">
                     {{ testingId === row.id ? '测试中…' : '测试' }}
                   </button>
+                  <button v-if="row.host === 'duckdb' && !isAdmin && row.owner === currentUser && row.extend_status !== 'pending'"
+                          class="linkbtn" @click="openExtendDlg(row)">申请延期</button>
+                  <template v-if="isAdmin && row.host === 'duckdb' && row.extend_status === 'pending'">
+                    <button class="linkbtn" style="color:#34d399" @click="reviewExtend(row, true)">同意+30天</button>
+                    <button class="linkbtn danger" @click="reviewExtend(row, false)">拒绝</button>
+                  </template>
                   <el-popconfirm v-if="!row.is_public || isAdmin" title="删除该数据源？" @confirm="remove(row)">
                     <template #reference>
                       <button class="linkbtn danger">删除</button>
@@ -70,14 +91,25 @@
               <span v-else class="badge muted">未测试</span>
             </div>
             <div class="dcard-meta">
-              <span class="mono">{{ row.host }}:{{ row.port }}</span>
-              <span>· {{ row.username }} / {{ row.dbname }}</span>
+              <span v-if="isAdmin" class="mono">归属: {{ row.is_public ? '公共' : row.owner }} ·</span>
+              <span class="mono">{{ row.host === 'duckdb' ? `DuckDB · ${formatSize(row.size_bytes)}` : `${row.host}:${row.port}` }}</span>
+              <span v-if="row.host === 'duckdb' && row.expires_at">· 至 {{ row.expires_at.slice(0, 10) }}</span>
+              <span v-else>· {{ row.username }} / {{ row.dbname }}</span>
+            </div>
+            <div v-if="row.extend_status === 'pending'" class="dcard-msg" style="color:#fbbf24">
+              ⏳ 延期审核中{{ row.extend_reason ? `（${row.extend_reason}）` : '' }}
             </div>
             <div v-if="row.last_test_msg" class="dcard-msg">{{ row.last_test_msg }}</div>
             <div class="dcard-ops">
               <button class="btn sm ghost" :disabled="testingId === row.id" @click="testOne(row)">
                 {{ testingId === row.id ? '测试中…' : '测试连接' }}
               </button>
+              <button v-if="row.host === 'duckdb' && !isAdmin && row.owner === currentUser && row.extend_status !== 'pending'"
+                      class="btn sm" @click="openExtendDlg(row)">申请延期</button>
+              <template v-if="isAdmin && row.host === 'duckdb' && row.extend_status === 'pending'">
+                <button class="btn sm primary" @click="reviewExtend(row, true)">同意+30天</button>
+                <button class="btn sm danger" @click="reviewExtend(row, false)">拒绝</button>
+              </template>
               <el-popconfirm v-if="!row.is_public || isAdmin" title="删除该数据源？" @confirm="remove(row)">
                 <template #reference>
                   <button class="btn sm danger">删除</button>
@@ -124,11 +156,27 @@
         </div>
       </template>
     </el-dialog>
+
+    <el-dialog v-model="extendDlg" title="申请延长文件库保存期（+30 天）" width="440px">
+      <p class="hint" style="margin:0 0 10px">
+        目标库：<b>{{ extendTarget?.name }}</b>（当前到期：{{ extendTarget?.expires_at?.slice(0, 10) || '-' }}）
+      </p>
+      <el-input v-model="extendReason" type="textarea" :rows="3" maxlength="120" show-word-limit
+                placeholder="请简述延期使用原因（提交后需管理员审批同意）" />
+      <template #footer>
+        <div class="dlg-foot">
+          <button class="btn ghost" @click="extendDlg = false">取消</button>
+          <button class="btn primary" :disabled="extendSaving || !extendReason.trim()" @click="submitExtend">
+            {{ extendSaving ? '提交中…' : '提交延期申请' }}
+          </button>
+        </div>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import api from '../api'
 
@@ -136,23 +184,72 @@ const emit = defineEmits(['changed'])
 
 const loading = ref(false)
 const items = ref([])
+const usedBytes = ref(0)
+const quotaBytes = ref(10 * 1024 * 1024)
 const isAdmin = (localStorage.getItem('nl2sql_role') || '') === 'admin'
+const currentUser = localStorage.getItem('nl2sql_user') || ''
+const usedMb = computed(() => (usedBytes.value / 1024 / 1024).toFixed(2))
+const quotaMb = computed(() => Math.round(quotaBytes.value / 1024 / 1024))
+const quotaPct = computed(() => Math.min(100, Math.round((usedBytes.value / Math.max(1, quotaBytes.value)) * 100)))
+
 const dlg = ref(false)
 const saving = ref(false)
 const testingId = ref(0)
+const extendDlg = ref(false)
+const extendTarget = ref(null)
+const extendReason = ref('')
+const extendSaving = ref(false)
 const form = reactive({
   name: '', host: '', port: 3306,
   username: '', password: '', dbname: '',
 })
 
+function formatSize(bytes) {
+  const b = Number(bytes || 0)
+  if (b < 1024) return `${b} B`
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`
+  return `${(b / 1024 / 1024).toFixed(2)} MB`
+}
+
 async function load() {
   loading.value = true
   try {
     const { data } = await api.get('/datasources')
-    items.value = data.items
+    items.value = data.items || []
+    usedBytes.value = data.used_bytes || 0
+    quotaBytes.value = data.quota_bytes || (10 * 1024 * 1024)
   } finally {
     loading.value = false
   }
+}
+
+function openExtendDlg(row) {
+  extendTarget.value = row
+  extendReason.value = ''
+  extendDlg.value = true
+}
+
+async function submitExtend() {
+  if (!extendTarget.value || !extendReason.value.trim()) return
+  extendSaving.value = true
+  try {
+    await api.post(`/datasources/${extendTarget.value.id}/extend-request`, {
+      reason: extendReason.value.trim(),
+    })
+    ElMessage.success('延期申请已提交，等待管理员审批')
+    extendDlg.value = false
+    load()
+  } finally {
+    extendSaving.value = false
+  }
+}
+
+async function reviewExtend(row, approve) {
+  try {
+    await api.post(`/datasources/${row.id}/extend-review`, { approve, days: 30 })
+    ElMessage.success(approve ? '已同意延期 +30 天' : '已拒绝延期申请')
+    load()
+  } catch { /* 拦截器已提示 */ }
 }
 
 function openForm() {
@@ -240,7 +337,22 @@ onMounted(load)
 .dlg-foot { display: flex; justify-content: flex-end; gap: 10px; }
 .dlg-foot .btn { min-width: 96px; }
 
-@media (max-width: 880px) {
+.quota-bar {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 9px 12px; margin-bottom: 12px; border-radius: 10px;
+  background: rgba(245, 158, 11, .07); border: 1px solid rgba(245, 158, 11, .2);
+  font-size: 12.5px; color: var(--text-2);
+}
+.quota-track {
+  flex: 1; min-width: 120px; max-width: 240px; height: 6px;
+  background: rgba(255, 255, 255, .08); border-radius: 999px; overflow: hidden;
+}
+.quota-track i {
+  display: block; height: 100%; background: linear-gradient(90deg, #f59e0b, #ea580c);
+  border-radius: 999px; transition: width .25s ease;
+}
+
+@media (max-width: 768px) {
   .dcards { display: flex; }
 }
 @media (max-width: 560px) {

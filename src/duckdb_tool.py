@@ -17,7 +17,9 @@ from typing import Dict, Any, List, Tuple, Optional
 
 from .tools import validate_sql, enforce_row_limit
 
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024         # 单文件上限 10 MB
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024          # 单文件上限 5 MB
+USER_DUCKDB_QUOTA_BYTES = 10 * 1024 * 1024  # 单账号总空间上限 10 MB（admin 100 MB）
+ADMIN_DUCKDB_QUOTA_BYTES = 100 * 1024 * 1024
 MAX_XLSX_UNZIPPED_BYTES = 50 * 1024 * 1024  # .xlsx 解压总大小上限 50 MB（防 Zip Bomb）
 MAX_GLOBAL_DUCKDB_BYTES = 200 * 1024 * 1024 # 全站 DuckDB 磁盘总配额 200 MB
 MAX_ROWS_PER_SHEET = 50000                  # 单表最多导入 5 万行，防止小内存机器 OOM
