@@ -118,19 +118,30 @@
               <el-select v-model="datasourceId" placeholder="默认数据源" clearable
                          size="small" class="ds-select" @focus="loadDatasources">
                 <el-option v-for="d in dsOptions" :key="d.id"
-                           :label="`${d.name}（${d.host}/${d.dbname}）`" :value="d.id" />
+                           :label="d.host === 'duckdb' ? `🦆 ${d.name}（DuckDB 文件）` : `${d.name}（${d.host}/${d.dbname}）`"
+                           :value="d.id" />
               </el-select>
+              <button type="button" class="btn sm" :disabled="duckUploading" @click="triggerDuckUpload">
+                {{ duckUploading ? '导入中…' : '🦆 传 Excel/CSV 直查' }}
+              </button>
+              <input ref="duckFileInput" type="file" accept=".xlsx,.csv" style="display:none" @change="onDuckFileChange" />
               <button type="button" class="btn sm" @click="schemaOpen = true">🗂️ 表结构</button>
               <button type="button" class="btn sm" @click="semanticOpen = true">📚 语义/收藏</button>
               <button v-if="messages.length" type="button" class="btn sm" @click="resetConversation">✨ 新对话</button>
-              <span class="dshint">支持多轮追问 · 切换数据源自动重读表结构</span>
+              <span class="dshint">支持 MySQL + DuckDB 混合查询 · 多轮追问</span>
             </div>
             <SchemaDrawer v-model="schemaOpen" :datasource-id="datasourceId" @insert="insertSchemaToken" />
             <SemanticDrawer v-model="semanticOpen" :datasource-id="datasourceId" @use-query="(q) => (question = q)" />
             <div class="composer-input">
               <el-input v-model="question" type="textarea" :rows="2" resize="none"
-                        class="q-input" placeholder="输入问题，Enter 发送 · Shift+Enter 换行"
+                        class="q-input" placeholder="输入问题，Enter 发送 · Shift+Enter 换行（可点右侧麦克风语音输入）"
                         @keydown.enter.exact.prevent="run" />
+              <button type="button" class="voice-btn" :class="{ recording: voiceRecording }"
+                      :disabled="running || voiceTranscribing"
+                      :title="voiceRecording ? '点击停止语音输入' : '语音输入中文问题'"
+                      @click="toggleVoiceInput">
+                {{ voiceTranscribing ? '⏳' : (voiceRecording ? '⏹' : '🎙️') }}
+              </button>
               <button class="send-btn" :disabled="running || !question.trim()" @click="run">
                 <span v-if="running" class="dotspin"></span>{{ running ? '思考中' : '发送' }}
               </button>
@@ -360,7 +371,7 @@ import CreateDb from '../components/CreateDb.vue'
 import AdminUsers from '../components/AdminUsers.vue'
 import SchemaDrawer from '../components/SchemaDrawer.vue'
 import SemanticDrawer from '../components/SemanticDrawer.vue'
-import { exportQueryCsv, submitQueryFeedback } from '../api'
+import { exportQueryCsv, submitQueryFeedback, uploadDuckdbFile, transcribeAudio } from '../api'
 
 const router = useRouter()
 const username = localStorage.getItem('nl2sql_user') || 'admin'
@@ -371,6 +382,13 @@ const tab = ref('query')
 const accountSheet = ref(false)
 const schemaOpen = ref(false)
 const semanticOpen = ref(false)
+const duckFileInput = ref(null)
+const duckUploading = ref(false)
+const voiceRecording = ref(false)
+const voiceTranscribing = ref(false)
+let speechRec = null
+let mediaRecorder = null
+let mediaChunks = []
 const conversationId = ref('c_' + Math.random().toString(36).slice(2, 12))
 const isMobile = ref(typeof window !== 'undefined' ? window.innerWidth <= 768 : false)
 function syncMobileState() {
@@ -529,6 +547,120 @@ function quickReply(opt) {
   question.value = opt
   run()
 }
+
+// ---- 嵌入式 DuckDB：上传 Excel/CSV 零建库即传即查 ----
+function triggerDuckUpload() {
+  if (duckUploading.value) return
+  duckFileInput.value?.click()
+}
+
+async function onDuckFileChange(e) {
+  const file = e.target?.files?.[0]
+  if (e.target) e.target.value = ''
+  if (!file) return
+  duckUploading.value = true
+  try {
+    const { data } = await uploadDuckdbFile(file)
+    await loadDatasources()
+    if (data?.datasource_id) {
+      datasourceId.value = data.datasource_id
+    }
+    ElMessage.success(data?.message || 'DuckDB 文件导入成功，可直接提问')
+  } catch { /* 拦截器已提示 */ } finally {
+    duckUploading.value = false
+  }
+}
+
+// ---- 语音输入：优先浏览器原生 Web Speech API，其次后端 /api/asr ----
+function stopVoiceSession() {
+  if (speechRec) {
+    try { speechRec.stop() } catch { /* ignore */ }
+    speechRec = null
+  }
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    try { mediaRecorder.stop() } catch { /* ignore */ }
+  }
+  voiceRecording.value = false
+}
+
+async function toggleVoiceInput() {
+  if (voiceRecording.value) {
+    stopVoiceSession()
+    return
+  }
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
+  if (SpeechRec) {
+    try {
+      const rec = new SpeechRec()
+      rec.lang = 'zh-CN'
+      rec.interimResults = true
+      rec.continuous = false
+      const baseText = question.value ? question.value + ' ' : ''
+      rec.onstart = () => { voiceRecording.value = true }
+      rec.onresult = (ev) => {
+        let txt = ''
+        for (let i = 0; i < ev.results.length; i++) {
+          txt += ev.results[i][0]?.transcript || ''
+        }
+        if (txt.trim()) question.value = (baseText + txt).trim()
+      }
+      rec.onerror = (ev) => {
+        voiceRecording.value = false
+        speechRec = null
+        if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+          ElMessage.warning('未获得麦克风权限（HTTPS 域名启用后可完整使用浏览器语音）')
+        } else if (ev.error !== 'no-speech' && ev.error !== 'aborted') {
+          ElMessage.warning(`语音识别中断：${ev.error}`)
+        }
+      }
+      rec.onend = () => {
+        voiceRecording.value = false
+        speechRec = null
+      }
+      speechRec = rec
+      rec.start()
+      return
+    } catch {
+      speechRec = null
+    }
+  }
+
+  // 降级通道：MediaRecorder 录音上传 /api/asr
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+    ElMessage.warning('当前浏览器或 HTTP 环境暂不支持麦克风，待 HTTPS 域名启用后即可使用语音输入')
+    return
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    mediaChunks = []
+    mediaRecorder = new MediaRecorder(stream)
+    mediaRecorder.ondataavailable = (ev) => { if (ev.data?.size) mediaChunks.push(ev.data) }
+    mediaRecorder.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop())
+      voiceRecording.value = false
+      const blob = new Blob(mediaChunks, { type: mediaRecorder?.mimeType || 'audio/webm' })
+      mediaRecorder = null
+      if (!blob.size) return
+      voiceTranscribing.value = true
+      try {
+        const { data } = await transcribeAudio(blob)
+        if (data?.text) {
+          question.value = question.value ? `${question.value} ${data.text}` : data.text
+          ElMessage.success('语音识别完成')
+        }
+      } catch { /* 拦截器已提示 */ } finally {
+        voiceTranscribing.value = false
+      }
+    }
+    mediaRecorder.start()
+    voiceRecording.value = true
+    ElMessage.info('正在录音，说完再次点击麦克风结束')
+  } catch {
+    ElMessage.warning('无法启动麦克风，请检查权限或在 HTTPS 环境下使用')
+  }
+}
+
+onUnmounted(() => stopVoiceSession())
 
 // ---- 数据源选项 ----
 async function loadDatasources() {
@@ -841,6 +973,27 @@ onMounted(async () => {
   box-shadow: 0 0 0 1px var(--line) inset;
 }
 .q-input :deep(.el-textarea__inner:focus) { box-shadow: 0 0 0 1px var(--accent) inset; }
+.voice-btn {
+  flex: none; height: 46px; width: 46px;
+  border-radius: 12px; border: 1px solid var(--line);
+  background: rgba(255, 255, 255, .04); color: var(--text);
+  font-size: 18px; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: all .15s ease; touch-action: manipulation;
+}
+.voice-btn:hover:not(:disabled) {
+  border-color: var(--accent); background: rgba(245, 158, 11, .14);
+}
+.voice-btn.recording {
+  border-color: #f87171; background: rgba(248, 113, 113, .22); color: #fecaca;
+  animation: vpulse 1.2s ease-in-out infinite;
+}
+.voice-btn:disabled { opacity: .45; cursor: not-allowed; }
+@keyframes vpulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(248, 113, 113, .45); }
+  50% { box-shadow: 0 0 0 6px rgba(248, 113, 113, 0); }
+}
+
 .send-btn {
   flex: none; height: 46px; min-width: 84px; padding: 0 18px;
   border-radius: 12px; border: 1px solid var(--accent);
@@ -962,7 +1115,28 @@ onMounted(async () => {
   .dshint { display: none; }
   .ds-select { width: 100%; max-width: 100%; flex: 1; }
   .q-input :deep(.el-textarea__inner) { font-size: 16px; padding: 9px 11px; border-radius: 11px; }
-  .send-btn { height: 44px; min-width: 76px; padding: 0 16px; font-size: 14px; border-radius: 11px; }
+  .voice-btn {
+  flex: none; height: 46px; width: 46px;
+  border-radius: 12px; border: 1px solid var(--line);
+  background: rgba(255, 255, 255, .04); color: var(--text);
+  font-size: 18px; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: all .15s ease; touch-action: manipulation;
+}
+.voice-btn:hover:not(:disabled) {
+  border-color: var(--accent); background: rgba(245, 158, 11, .14);
+}
+.voice-btn.recording {
+  border-color: #f87171; background: rgba(248, 113, 113, .22); color: #fecaca;
+  animation: vpulse 1.2s ease-in-out infinite;
+}
+.voice-btn:disabled { opacity: .45; cursor: not-allowed; }
+@keyframes vpulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(248, 113, 113, .45); }
+  50% { box-shadow: 0 0 0 6px rgba(248, 113, 113, 0); }
+}
+
+.send-btn { height: 44px; min-width: 76px; padding: 0 16px; font-size: 14px; border-radius: 11px; }
 
   .hist-panel { padding: 14px 12px; }
   .hist-tools { justify-content: space-between; width: 100%; }

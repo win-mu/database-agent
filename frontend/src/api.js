@@ -68,4 +68,23 @@ export const deleteSavedQuery = (id) => api.delete(`/saved-queries/${id}`)
 export const uploadCsvSchema = (csv_text, table_name = 'uploaded_data') =>
   api.post('/schema/upload-csv', { csv_text, table_name })
 
+export const uploadDuckdbFile = (file, name = '') => {
+  const fd = new FormData()
+  fd.append('file', file)
+  if (name) fd.append('name', name)
+  return api.post('/duckdb/upload', fd, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 60000,
+  })
+}
+
+export const transcribeAudio = (blob, filename = 'voice.webm') => {
+  const fd = new FormData()
+  fd.append('file', blob, filename)
+  return api.post('/asr', fd, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 30000,
+  })
+}
+
 export default api

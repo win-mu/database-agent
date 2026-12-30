@@ -24,6 +24,7 @@ _old_login_backup.html
 logs/
 history.db
 chroma_db/
+duckdb_files/
 
 # 其他项目（实习平台在独立目录，不进本仓库）
 shixi/

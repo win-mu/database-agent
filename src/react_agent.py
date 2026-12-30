@@ -145,6 +145,10 @@ class DatabaseAgent(ReActAgent):
             config=self.config,
             max_steps=self.max_steps,
         )
+        effective_cfg = db_config or self.db_config
+        if effective_cfg is not None and getattr(effective_cfg, "host", "") == "duckdb":
+            from .duckdb_tool import DuckDBQueryTool
+            child.db_tool = DuckDBQueryTool(effective_cfg.database)
         child.datasource_key = datasource_key or "default"
         child._confirm_lock = self._confirm_lock
         child._confirm_events = self._confirm_events

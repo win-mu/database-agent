@@ -45,7 +45,7 @@ from typing import Callable, Optional
 
 import jwt as pyjwt
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -670,6 +670,21 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         ds = app.state.datasources.get(ds_id, owner=_ds_scope(auth))
         if ds is None:
             raise HTTPException(404, "数据源不存在或无权访问")
+        if ds.get("host") == "duckdb":
+            from src.duckdb_tool import DuckDBQueryTool
+            tool = DuckDBQueryTool(ds["dbname"])
+            try:
+                ok = tool.connect()
+                if ok:
+                    info = tool.get_schema_detail()
+                    cnt = len(info.get("tables") or [])
+                    result = {"ok": True, "message": f"DuckDB 文件就绪，共 {cnt} 张表"}
+                else:
+                    result = {"ok": False, "message": "DuckDB 文件不存在或已损坏"}
+            finally:
+                tool.disconnect()
+            app.state.datasources.record_test(ds_id, result["ok"], result["message"])
+            return {"id": ds_id, **result}
         try:
             password = DatasourceStore.decrypt(ds["password_enc"])
         except ValueError as e:
@@ -682,8 +697,18 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
 
     @app.delete("/api/datasources/{ds_id}")
     def datasource_delete(ds_id: int, auth: dict = Depends(current_auth)):
+        ds = app.state.datasources.get(ds_id, owner=_ds_scope(auth))
+        if ds is None:
+            raise HTTPException(404, "数据源不存在或无权访问")
         if not app.state.datasources.delete(ds_id, owner=_ds_scope(auth)):
             raise HTTPException(404, "数据源不存在或无权访问")
+        if ds.get("host") == "duckdb" and ds.get("dbname"):
+            try:
+                p = Path(ds["dbname"])
+                if p.exists() and p.suffix == ".duckdb":
+                    p.unlink()
+            except OSError:
+                pass
         logger.info("数据源删除: id=%s by %s", ds_id, auth["username"])
         return {"ok": True}
 
@@ -960,15 +985,21 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             raise HTTPException(400, str(e))
         return _build_config_from_ds(ds, pwd)
 
+    def _make_query_tool(cfg):
+        if getattr(cfg, "host", "") == "duckdb":
+            from src.duckdb_tool import DuckDBQueryTool
+            return DuckDBQueryTool(cfg.database)
+        from src.tools import DatabaseQueryTool
+        return DatabaseQueryTool(cfg)
+
     @app.get("/api/schema")
     def get_schema_browser(datasource_id: Optional[int] = None,
                            auth: dict = Depends(current_auth)):
         """返回当前数据源的结构化表/字段/注释/外键信息，供前端 Schema 浏览器与 ER 图展示"""
-        from src.tools import DatabaseQueryTool
         cfg = _resolve_ds_config(datasource_id, auth)
         if cfg is None:
             raise HTTPException(400, "默认数据源未初始化")
-        tool = DatabaseQueryTool(cfg)
+        tool = _make_query_tool(cfg)
         try:
             data = tool.get_schema_structured()
             if data.get("error"):
@@ -982,7 +1013,7 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         """安全导出只读 SQL 查询结果为 UTF-8 BOM CSV（Excel 直接打开无乱码，上限 5000 行）"""
         import csv
         import io
-        from src.tools import DatabaseQueryTool, validate_sql, enforce_row_limit
+        from src.tools import validate_sql, enforce_row_limit
 
         ok, msg = validate_sql(req.sql)
         if not ok:
@@ -992,7 +1023,7 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         cfg = _resolve_ds_config(req.datasource_id, auth)
         if cfg is None:
             raise HTTPException(400, "默认数据源未初始化")
-        tool = DatabaseQueryTool(cfg)
+        tool = _make_query_tool(cfg)
         try:
             res = tool.execute_query(safe_sql)
         finally:
@@ -1090,6 +1121,85 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             owner=auth["username"])
         app.state.datasources.record_test(ds_id, True, f"CSV 建库成功，1 张表 / {rows_n} 行")
         return {"ok": True, "datasource_id": ds_id, "dbname": db_name, "rows": rows_n}
+
+    @app.post("/api/duckdb/upload")
+    async def upload_duckdb_file(
+        file: UploadFile = File(...),
+        name: str = Form(default=""),
+        auth: dict = Depends(current_auth),
+    ):
+        """嵌入式 DuckDB：上传 .xlsx / .csv 零建库即传即查（不污染 MySQL）"""
+        from src.duckdb_tool import import_file_to_duckdb
+
+        raw = await file.read()
+        fname = file.filename or "upload.csv"
+        try:
+            db_path, tables_meta, total_rows = import_file_to_duckdb(
+                raw, fname, owner=auth["username"]
+            )
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except Exception as e:
+            logger.exception("DuckDB 导入失败")
+            raise HTTPException(500, f"文件解析失败: {e}")
+
+        ds_name = (name or "").strip()[:40] or f"DuckDB·{Path(fname).stem[:24]}"
+        ds_id = app.state.datasources.create(
+            name=ds_name,
+            host="duckdb",
+            port=0,
+            username="duckdb",
+            password="",
+            dbname=db_path,
+            owner=auth["username"],
+        )
+        t_names = ", ".join(t["name"] for t in tables_meta[:4])
+        msg = f"DuckDB 导入成功：{len(tables_meta)} 张表 ({t_names}) / 共 {total_rows} 行"
+        app.state.datasources.record_test(ds_id, True, msg)
+        logger.info("DuckDB 上传建库: id=%s name=%s tables=%d rows=%d by %s",
+                    ds_id, ds_name, len(tables_meta), total_rows, auth["username"])
+        return {
+            "ok": True,
+            "datasource_id": ds_id,
+            "name": ds_name,
+            "tables": tables_meta,
+            "total_rows": total_rows,
+            "message": msg,
+        }
+
+    @app.post("/api/asr")
+    async def speech_to_text(
+        file: UploadFile = File(...),
+        auth: dict = Depends(current_auth),
+    ):
+        """可选云端语音转文字（兼容 OpenAI /audio/transcriptions 协议，如硅基流动 SenseVoice）"""
+        import httpx
+
+        api_key = (os.getenv("ASR_API_KEY") or "").strip()
+        if not api_key:
+            raise HTTPException(503, "未配置云端 ASR_API_KEY，请使用浏览器原生语音识别或配置密钥")
+        base_url = (os.getenv("ASR_BASE_URL") or "https://api.siliconflow.cn/v1").rstrip("/")
+        model = (os.getenv("ASR_MODEL") or "FunAudioLLM/SenseVoiceSmall").strip()
+        audio_bytes = await file.read()
+        if not audio_bytes or len(audio_bytes) > 10 * 1024 * 1024:
+            raise HTTPException(400, "音频为空或超过 10MB 限制")
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(
+                    f"{base_url}/audio/transcriptions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    data={"model": model},
+                    files={"file": (file.filename or "audio.webm", audio_bytes, file.content_type or "audio/webm")},
+                )
+            if resp.status_code != 200:
+                raise HTTPException(502, f"ASR 服务返回 {resp.status_code}")
+            data = resp.json()
+            return {"ok": True, "text": (data.get("text") or "").strip()}
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.exception("ASR 转写失败")
+            raise HTTPException(502, f"语音识别失败: {e}")
 
     @app.get("/api/semantic")
     def list_semantic(datasource_id: Optional[int] = None, auth: dict = Depends(current_auth)):
