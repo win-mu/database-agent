@@ -13,9 +13,12 @@ venv/
 # 本地数据库/日志/缓存
 *.log
 *.db
+*.db-shm
+*.db-wal
 *.rdb
 tmp*.db
 _tmp_*
+evalcheck_*/
 _write_probe.txt
 _old_login_backup.html
 logs/
@@ -25,7 +28,8 @@ chroma_db/
 # 其他项目（实习平台在独立目录，不进本仓库）
 shixi/
 data-gym-cache/
-eval/
+eval/results/
+eval/.chroma_eval/
 frontend/Microsoft/
 portal_login.html
 

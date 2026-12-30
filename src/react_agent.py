@@ -209,6 +209,13 @@ class DatabaseAgent(ReActAgent):
             )
 
         formatted_result = format_query_result(result)
+        # 空结果自探查引导：当 SQL 含文本字面量过滤且查出 0 行时，引导 Agent 先查真实枚举值或近义词/LIKE 重试
+        if result.get("row_count") == 0 and "'" in sql:
+            formatted_result += (
+                "\n提示：查询返回 0 行。若筛选条件涉及分类/状态/部门/商户等文本值且可能是近义词或别称，"
+                "可先用 ExecuteQuery 执行 `SELECT DISTINCT 目标列 FROM 表名 LIMIT 30` 查看库内真实取值，"
+                "再映射到真实值或改用 LIKE 重试一次；若确认确实无匹配数据再 Finish。"
+            )
         return formatted_result
 
     # ================= 人工确认闸门 =================

@@ -271,7 +271,7 @@ class DatabaseQueryTool:
     def _schema_cache_key(self) -> str:
         """Schema 缓存键：按 连接目标+库名 隔离（不同库不串缓存）"""
         c = self.config
-        return f"cache:schema:v2:{c.host}:{c.port}:{c.database}"
+        return f"cache:schema:v3:{c.host}:{c.port}:{c.database}"
 
     def get_schema_map(self) -> dict:
         """获取结构化 Schema：{表名小写: {字段名小写}} —— 供字段一致性校验用
@@ -328,6 +328,13 @@ class DatabaseQueryTool:
                 WHERE table_schema = DATABASE()
                 ORDER BY table_name, ordinal_position
             """)
+            # 低基数枚举值采样（事前 Value Grounding，让模型自动将“吃饭/花销”对齐到库内真实取值）
+            # 跳过明显高基数/敏感/自由文本列，且仅保留去重值 <= 15 个且单值 <= 24 字符的列
+            _skip_sample_cols = {
+                "id", "name", "title", "email", "phone", "password", "password_enc",
+                "note", "notes", "highlight", "feedback", "takeaway", "output_desc",
+                "bed_time", "wake_time", "company", "merchant", "sub_topic", "creator",
+            }
             cols_by_table: Dict[str, list] = {}
             for tbl, col, dtype, nullable, ckey, comment in cursor.fetchall():
                 flags = [dtype]
@@ -339,6 +346,29 @@ class DatabaseQueryTool:
                 c_str = str(comment or "").strip()
                 if c_str:
                     desc += f" /* {c_str[:60]} */"
+
+                # 对 enum / varchar / char 做轻量枚举采样（最多查 16 个不同值，失败静默降级）
+                col_lower = str(col).lower()
+                dtype_lower = str(dtype or "").lower()
+                if (
+                    dtype_lower in ("enum", "varchar", "char")
+                    and col_lower not in _skip_sample_cols
+                    and not str(tbl).lower().startswith("v_")
+                ):
+                    try:
+                        safe_col = str(col).replace("`", "``")
+                        safe_tbl = str(tbl).replace("`", "``")
+                        cursor.execute(
+                            f"SELECT /*+ MAX_EXECUTION_TIME(500) */ DISTINCT `{safe_col}` "
+                            f"FROM `{safe_tbl}` "
+                            f"WHERE `{safe_col}` IS NOT NULL AND `{safe_col}` <> '' LIMIT 16"
+                        )
+                        vals = [str(r[0]).strip() for r in cursor.fetchall() if r and r[0] is not None]
+                        if 1 <= len(vals) <= 15 and all(len(v) <= 24 for v in vals):
+                            desc += f" [可选值: {', '.join(vals)}]"
+                    except Exception:
+                        pass
+
                 cols_by_table.setdefault(tbl, []).append(desc)
 
             # 3) 外键关联关系（辅助模型正确 JOIN）
@@ -444,6 +474,7 @@ class SQLGeneratorTool:
 4. 日期格式 'YYYY-MM-DD'
 5. 字符串使用单引号
 6. 确保SQL语句安全，避免SQL注入
+7. 若表结构字段后附带 `[可选值: ...]`，必须将用户的口语/近义词映射到最匹配的真实可选值（如“吃饭/外卖”→'餐饮'，“花销/消费”→'支出'，“人力”→'HR'），严禁生造库里不存在的枚举值
 
 # 数据库表结构:
 {schema_info}
