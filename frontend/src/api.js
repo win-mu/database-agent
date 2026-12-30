@@ -46,4 +46,26 @@ export const adminResetUserPassword = (username, new_password) =>
 export const adminDeleteUser = (username) =>
   api.delete(`/admin/users/${encodeURIComponent(username)}`)
 
+// P1/P2 新增：Schema 浏览器、CSV 导出、Few-shot 反馈、语义字典、收藏查询、CSV 建库
+export const fetchSchemaBrowser = (datasourceId = null) =>
+  api.get('/schema', { params: datasourceId != null ? { datasource_id: datasourceId } : {} })
+
+export const exportQueryCsv = (sql, datasourceId = null) =>
+  api.post('/export', { sql, datasource_id: datasourceId }, { responseType: 'blob' })
+
+export const submitQueryFeedback = (question, sql, datasourceId = null) =>
+  api.post('/feedback', { question, sql, datasource_id: datasourceId })
+
+export const listSemanticRules = (datasourceId = null) =>
+  api.get('/semantic', { params: datasourceId != null ? { datasource_id: datasourceId } : {} })
+export const addSemanticRule = (payload) => api.post('/semantic', payload)
+export const deleteSemanticRule = (id) => api.delete(`/semantic/${id}`)
+
+export const listSavedQueries = () => api.get('/saved-queries')
+export const addSavedQuery = (payload) => api.post('/saved-queries', payload)
+export const deleteSavedQuery = (id) => api.delete(`/saved-queries/${id}`)
+
+export const uploadCsvSchema = (csv_text, table_name = 'uploaded_data') =>
+  api.post('/schema/upload-csv', { csv_text, table_name })
+
 export default api

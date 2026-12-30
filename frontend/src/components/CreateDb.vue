@@ -14,6 +14,11 @@
           <span v-if="proposing" class="dotspin"></span>
           {{ proposing ? 'AI 提取中…' : '① AI 提取表结构' }}
         </button>
+        <button type="button" class="btn" :disabled="csvUploading" @click="triggerCsv">
+          <span v-if="csvUploading" class="dotspin"></span>
+          {{ csvUploading ? 'CSV 建库中…' : '📄 上传 CSV 直接建库' }}
+        </button>
+        <input ref="csvFileRef" type="file" accept=".csv,text/csv" style="display:none" @change="onCsvSelected" />
         <button v-if="proposal" class="btn ghost" @click="reset">重新开始</button>
       </div>
     </div>
@@ -61,7 +66,7 @@
 <script setup>
 import { ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import api from '../api'
+import api, { uploadCsvSchema } from '../api'
 
 const emit = defineEmits(['created'])
 
@@ -75,6 +80,35 @@ const content = ref('')
 const proposal = ref(null)
 const proposing = ref(false)
 const applying = ref(false)
+const csvUploading = ref(false)
+const csvFileRef = ref(null)
+
+function triggerCsv() {
+  if (csvFileRef.value) {
+    csvFileRef.value.value = ''
+    csvFileRef.value.click()
+  }
+}
+
+async function onCsvSelected(e) {
+  const file = e.target?.files?.[0]
+  if (!file) return
+  if (file.size > 500000) {
+    ElMessage.warning('CSV 文件不能超过 500KB')
+    return
+  }
+  csvUploading.value = true
+  try {
+    const csvText = await file.text()
+    const rawName = (file.name || 'uploaded_data').replace(/\.csv$/i, '')
+    const tableName = rawName.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 40) || 'uploaded_data'
+    const { data } = await uploadCsvSchema(csvText, tableName)
+    ElMessage.success(`CSV 建库成功：1 张表 / ${data.rows} 行`)
+    emit('created', data.datasource_id)
+  } catch { /* 拦截器提示 */ } finally {
+    csvUploading.value = false
+  }
+}
 
 function previewRows(t) {
   return t.rows.slice(0, 50).map((row) => {

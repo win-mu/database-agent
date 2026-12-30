@@ -17,7 +17,10 @@
 
     <!-- 关键产出：SQL / 确认 / 结果 / 完成 / 错误 —— 始终可见 -->
     <EventCard v-for="(ev, i) in keyEvents" :key="'k' + i"
-               :ev="ev" :replay="replay" @confirm="$emit('confirm', ...arguments)" />
+               :ev="ev" :replay="replay"
+               @confirm="$emit('confirm', ...arguments)"
+               @export-csv="$emit('export-csv', ...arguments)"
+               @feedback="$emit('feedback', ...arguments)" />
   </div>
 </template>
 
@@ -29,7 +32,7 @@ const props = defineProps({
   events: { type: Array, required: true },
   replay: { type: Boolean, default: false },
 })
-defineEmits(['confirm'])
+defineEmits(['confirm', 'export-csv', 'feedback'])
 
 const PROCESS_TYPES = new Set(['step_start', 'step', 'tool', 'observation'])
 const open = ref(false)

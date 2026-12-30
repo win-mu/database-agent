@@ -7,6 +7,15 @@
                 class="rc-tab" :class="{ on: tab === t.key }" @click="switchTab(t.key)">
           {{ t.label }}
         </button>
+        <template v-if="tab !== 'table' && columns.length >= 2">
+          <select v-model.number="selectedCat" class="rc-axis-sel" title="X轴/维度列" @change="render">
+            <option v-for="(c, i) in columns" :key="'x' + i" :value="i">维度: {{ c }}</option>
+          </select>
+          <select v-model.number="selectedNum" class="rc-axis-sel" title="Y轴/数值列" @change="render">
+            <option v-for="(c, i) in columns" :key="'y' + i" :value="i">指标: {{ c }}</option>
+          </select>
+          <button type="button" class="rc-tab" @click="downloadPng">⬇️ 图表PNG</button>
+        </template>
       </div>
       <div v-show="tab === 'table'" class="rc-body tablewrap">
         <table class="tbl">
@@ -45,7 +54,6 @@ const chartRef = ref(null)
 let chart = null
 const tab = ref('table')
 
-// ---- 图表配色（与全局暖金暗色主题一致） ----
 const AXIS = '#9e8a79'
 const TEXT = '#fff8ee'
 const SPLIT = 'rgba(251,191,36,.08)'
@@ -60,7 +68,6 @@ const tooltipBase = {
   extraCssText: 'border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.45);',
 }
 
-// ---- 列类型推断：数值列 / 类别列 ----
 const isNum = (v) => v !== null && v !== '' && !Number.isNaN(Number(v))
 const colTypes = computed(() =>
   props.columns.map((_, j) => {
@@ -71,8 +78,14 @@ const colTypes = computed(() =>
 )
 const numIdx = computed(() => colTypes.value.findIndex((t) => t === 'num'))
 const catIdx = computed(() => colTypes.value.findIndex((t) => t === 'cat'))
+const selectedCat = ref(0)
+const selectedNum = ref(0)
 
-// ---- 智能默认图：有数值列+类别列→柱状；纯数值→柱状；否则只能表格 ----
+function syncDefaultAxes() {
+  selectedCat.value = catIdx.value >= 0 ? catIdx.value : 0
+  selectedNum.value = numIdx.value >= 0 ? numIdx.value : (props.columns.length > 1 ? 1 : 0)
+}
+
 const defaultTab = computed(() => {
   if (props.rows.length === 0) return 'table'
   if (numIdx.value === -1) return 'table'
@@ -80,8 +93,8 @@ const defaultTab = computed(() => {
 })
 
 function buildOption(type) {
-  const cats = catIdx.value >= 0 ? catIdx.value : 0
-  const nums = numIdx.value >= 0 ? numIdx.value : (colTypes.value.findIndex((t) => t === 'num'), 0)
+  const cats = selectedCat.value
+  const nums = selectedNum.value
   const labels = props.rows.map((r) => String(r[cats] ?? ''))
   const values = props.rows.map((r) => Number(r[nums]) || 0)
 
@@ -154,15 +167,25 @@ function switchTab(key) {
   nextTick(render)
 }
 
+function downloadPng() {
+  if (!chart) return
+  const url = chart.getDataURL({ type: 'png', pixelRatio: 2, backgroundColor: '#15100e' })
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `chart_${Date.now()}.png`
+  a.click()
+}
+
 function onResize() { chart?.resize() }
 
 watch(
   () => [props.columns, props.rows],
-  () => { tab.value = defaultTab.value; if (chart) { chart.dispose(); chart = null } nextTick(render) },
+  () => { syncDefaultAxes(); tab.value = defaultTab.value; if (chart) { chart.dispose(); chart = null } nextTick(render) },
   { deep: true },
 )
 
 onMounted(() => {
+  syncDefaultAxes()
   tab.value = defaultTab.value
   window.addEventListener('resize', onResize)
   nextTick(render)
@@ -176,7 +199,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .rc { margin-top: 6px; }
 .rc-empty { padding: 18px 0 8px; }
-.rc-tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+.rc-tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; align-items: center; }
 .rc-tab {
   font-size: 12px; padding: 5px 12px; border-radius: 999px; cursor: pointer;
   background: rgba(255, 255, 255, .05); color: var(--muted);
@@ -184,6 +207,11 @@ onBeforeUnmount(() => {
 }
 .rc-tab:hover { color: var(--text); border-color: rgba(255, 255, 255, .22); }
 .rc-tab.on { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+.rc-axis-sel {
+  font-size: 11.5px; padding: 4px 8px; border-radius: 8px;
+  background: rgba(255, 255, 255, .06); color: var(--text);
+  border: 1px solid var(--line); outline: none;
+}
 
 .rc-body {
   max-height: 340px; overflow: auto;

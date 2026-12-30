@@ -1,6 +1,21 @@
 <template>
   <div class="app-shell">
-    <!-- ============ 侧边导航（移动端变为顶部横向滑动条） ============ -->
+    <!-- ============ 手机端专属顶部栏（≤768px 显示） ============ -->
+    <header class="m-topbar">
+      <a href="/portal" class="m-back-pill" aria-label="返回统一工作台">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 18l-6-6 6-6"/></svg>
+        <span>工作台</span>
+      </a>
+      <div class="m-top-title">
+        <strong>{{ meta.title }}</strong>
+        <span class="m-top-status" :class="status.cls"><i></i>{{ status.text }}</span>
+      </div>
+      <button type="button" class="m-avatar-btn" @click="accountSheet = true" aria-label="账号与更多">
+        <span>{{ initial }}</span>
+      </button>
+    </header>
+
+    <!-- ============ 侧边导航（桌面端显示） ============ -->
     <aside class="sidebar">
       <div class="brand">
         <div class="logo">N</div>
@@ -78,7 +93,8 @@
               <span class="bubble-meta" v-if="m.dsName"> · {{ m.dsName }}</span>
             </div>
             <div class="bubble-ai">
-              <ChatMessage :events="m.events" @confirm="doConfirm" />
+              <ChatMessage :events="m.events" @confirm="doConfirm"
+                           @export-csv="doExportCsv" @feedback="(sql) => doFeedback(m.question, sql)" />
             </div>
           </div>
 
@@ -87,7 +103,8 @@
             <div class="bubble-user">{{ pending.question }}</div>
             <div class="bubble-ai">
               <div v-if="!pending.events.length" class="thinking"><i></i><i></i><i></i></div>
-              <ChatMessage v-else :events="pending.events" @confirm="doConfirm" />
+              <ChatMessage v-else :events="pending.events" @confirm="doConfirm"
+                           @export-csv="doExportCsv" @feedback="(sql) => doFeedback(pending.question, sql)" />
             </div>
           </div>
         </div>
@@ -101,8 +118,11 @@
                 <el-option v-for="d in dsOptions" :key="d.id"
                            :label="`${d.name}（${d.host}/${d.dbname}）`" :value="d.id" />
               </el-select>
-              <span class="dshint">切换后自动重读该库表结构</span>
+              <button type="button" class="btn sm" @click="schemaOpen = true">🗂️ 表结构</button>
+              <button v-if="messages.length" type="button" class="btn sm" @click="resetConversation">✨ 新对话</button>
+              <span class="dshint">支持多轮追问 · 切换数据源自动重读表结构</span>
             </div>
+            <SchemaDrawer v-model="schemaOpen" :datasource-id="datasourceId" @insert="insertSchemaToken" />
             <div class="composer-input">
               <el-input v-model="question" type="textarea" :rows="2" resize="none"
                         class="q-input" placeholder="输入问题，Enter 发送 · Shift+Enter 换行"
@@ -231,7 +251,7 @@
     </main>
 
     <!-- 历史详情：完整事件回放 -->
-    <el-drawer v-model="detailOpen" size="640px" :title="detail.question || '历史详情'">
+    <el-drawer v-model="detailOpen" :size="isMobile ? '100%' : '640px'" :title="detail.question || '历史详情'">
       <div class="detail-meta">
         <span v-if="detail.deleted" class="badge muted">已删除</span>
         <span v-else class="badge" :class="detail.status === 'success' ? 'ok' : 'err'">
@@ -248,7 +268,7 @@
     </el-drawer>
 
     <!-- 改密码 -->
-    <el-dialog v-model="pwdDlg" title="修改密码" width="400px">
+    <el-dialog v-model="pwdDlg" title="修改密码" :width="isMobile ? '92%' : '400px'">
       <el-form :model="pwdForm" label-position="top" class="pwd-form">
         <el-form-item label="原密码" required>
           <el-input v-model="pwdForm.old_password" type="password"
@@ -272,11 +292,60 @@
         </div>
       </template>
     </el-dialog>
+
+    <!-- ============ 手机端底部 App TabBar ============ -->
+    <nav class="m-tabbar" aria-label="手机端功能导航">
+      <button type="button" class="m-tab" :class="{ active: tab === 'query' }" @click="tab = 'query'">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span>对话</span>
+      </button>
+      <button type="button" class="m-tab" :class="{ active: tab === 'history' }" @click="switchHistory">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        <span>历史</span>
+      </button>
+      <button type="button" class="m-tab" :class="{ active: tab === 'ingest' }" @click="tab = 'ingest'">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/><rect x="3" y="3" width="18" height="18" rx="4"/></svg>
+        <span>建库</span>
+      </button>
+      <button type="button" class="m-tab" :class="{ active: tab === 'datasources' }" @click="switchDatasources">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/><path d="M4 11.5v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
+        <span>数据源</span>
+      </button>
+    </nav>
+
+    <!-- ============ 手机端账号与更多 Bottom Sheet ============ -->
+    <div v-if="accountSheet" class="m-sheet-mask" @click.self="accountSheet = false">
+      <div class="m-sheet" role="dialog" aria-modal="true" aria-label="账号菜单">
+        <div class="m-sheet-handle"></div>
+        <div class="m-sheet-user">
+          <span class="m-sheet-avatar">{{ initial }}</span>
+          <div class="m-sheet-meta">
+            <strong>{{ username }}</strong>
+            <span>{{ role === 'admin' ? '管理员账号' : '普通用户' }} · NL2SQL 中台</span>
+          </div>
+        </div>
+        <div class="m-sheet-list">
+          <button v-if="role === 'admin'" type="button" class="m-sheet-item" @click="tab = 'users'; accountSheet = false">
+            <span>👥 账号管理（管理员）</span><span class="m-sheet-arrow">›</span>
+          </button>
+          <button type="button" class="m-sheet-item" @click="accountSheet = false; pwdDlg = true">
+            <span>🔐 修改登录密码</span><span class="m-sheet-arrow">›</span>
+          </button>
+          <a href="/portal" class="m-sheet-item">
+            <span>🏠 返回统一工作台</span><span class="m-sheet-arrow">›</span>
+          </a>
+          <button type="button" class="m-sheet-item danger" @click="accountSheet = false; logout()">
+            <span>🚪 退出登录</span><span class="m-sheet-arrow">›</span>
+          </button>
+        </div>
+        <button type="button" class="m-sheet-cancel" @click="accountSheet = false">取消</button>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import api from '../api'
@@ -285,6 +354,8 @@ import ChatMessage from '../components/ChatMessage.vue'
 import Datasources from '../components/Datasources.vue'
 import CreateDb from '../components/CreateDb.vue'
 import AdminUsers from '../components/AdminUsers.vue'
+import SchemaDrawer from '../components/SchemaDrawer.vue'
+import { exportQueryCsv, submitQueryFeedback } from '../api'
 
 const router = useRouter()
 const username = localStorage.getItem('nl2sql_user') || 'admin'
@@ -292,6 +363,15 @@ const role = localStorage.getItem('nl2sql_role') || 'user'
 const initial = (username || 'U').slice(0, 1).toUpperCase()
 
 const tab = ref('query')
+const accountSheet = ref(false)
+const schemaOpen = ref(false)
+const conversationId = ref('c_' + Math.random().toString(36).slice(2, 12))
+const isMobile = ref(typeof window !== 'undefined' ? window.innerWidth <= 768 : false)
+function syncMobileState() {
+  isMobile.value = window.innerWidth <= 768
+}
+onMounted(() => window.addEventListener('resize', syncMobileState))
+onUnmounted(() => window.removeEventListener('resize', syncMobileState))
 const question = ref('')
 const datasourceId = ref(null)
 const dsOptions = ref([])
@@ -340,7 +420,7 @@ async function run() {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${localStorage.getItem('nl2sql_token')}`,
       },
-      body: JSON.stringify({ question: q, datasource_id: datasourceId.value || null }),
+      body: JSON.stringify({ question: q, datasource_id: datasourceId.value || null, conversation_id: conversationId.value }),
     })
     if (resp.status === 401) {
       localStorage.removeItem('nl2sql_token')
@@ -394,11 +474,42 @@ function scrollToBottom() {
   })
 }
 
-// ---- 确认闸门 ----
+// ---- 确认闸门 / 导出 / 反馈 / 多轮重置 ----
 async function doConfirm(confirm_id, approve) {
   try {
     await api.post('/confirm', { confirm_id, approve })
     ElMessage.success(approve ? '已确认，继续执行' : '已取消执行')
+  } catch { /* 拦截器已提示 */ }
+}
+
+function resetConversation() {
+  messages.value = []
+  conversationId.value = 'c_' + Math.random().toString(36).slice(2, 12)
+  ElMessage.success('已开启新对话上下文')
+}
+
+function insertSchemaToken(token) {
+  question.value = question.value ? `${question.value} ${token}` : token
+  schemaOpen.value = false
+}
+
+async function doExportCsv(sql) {
+  try {
+    const { data } = await exportQueryCsv(sql, datasourceId.value || null)
+    const url = URL.createObjectURL(new Blob([data], { type: 'text/csv;charset=utf-8' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `query_export_${Date.now()}.csv`
+    a.click()
+    URL.revokeObjectURL(url)
+    ElMessage.success('CSV 已导出')
+  } catch { /* 拦截器已提示 */ }
+}
+
+async function doFeedback(q, sql) {
+  try {
+    await submitQueryFeedback(q, sql, datasourceId.value || null)
+    ElMessage.success('已沉淀到当前数据源 Few-shot 知识库')
   } catch { /* 拦截器已提示 */ }
 }
 
@@ -754,81 +865,154 @@ onMounted(async () => {
 .dlg-foot { display: flex; justify-content: flex-end; gap: 10px; }
 .dlg-foot .btn { min-width: 96px; }
 
-/* ============ 移动端（≤880px） ============ */
-@media (max-width: 880px) {
+/* ============ 移动端专属 App 视图（≤768px） ============ */
+.m-topbar, .m-tabbar { display: none; }
+
+@media (max-width: 768px) {
   .app-shell {
-    flex-direction: column; gap: 10px;
-    padding: 10px 10px calc(10px + env(safe-area-inset-bottom));
+    flex-direction: column; gap: 0;
+    height: 100dvh; min-height: 100dvh;
+    padding: 0;
   }
-  .sidebar {
-    width: 100%; flex-direction: row; align-items: center; flex: none;
-    max-height: none; overflow-x: auto; overflow-y: hidden;
-    padding: 8px; gap: 4px; border-radius: 14px;
-    scrollbar-width: none; -webkit-overflow-scrolling: touch;
-  }
-  .sidebar::-webkit-scrollbar { display: none; }
-  .brand, .nav-group-label { display: none; }
-  .nav-group { display: flex; margin: 0; gap: 4px; flex: none; }
-  .nav-item {
-    white-space: nowrap; width: auto; padding: 8px 12px; margin: 0;
-    font-size: 13px; letter-spacing: .5px; flex: none;
-  }
-  .nav-item.active { letter-spacing: .5px; }
-  .nav-item.active::before { top: auto; bottom: 2px; left: 25%; right: 25%; width: auto; height: 2px; }
-  .portal-back {
-    margin-top: 0; width: auto; flex: none; white-space: nowrap;
-    padding: 8px 10px; font-size: 12.5px; letter-spacing: 0;
-  }
-  .side-user {
-    margin: 0 0 0 auto; padding: 0 2px 0 8px; flex: none;
-    border-top: none; border-left: 1px solid var(--line);
-    flex-direction: row; align-items: center; gap: 6px;
-  }
-  .who { font-size: 12px; gap: 6px; }
-  .avatar { width: 24px; height: 24px; font-size: 11px; }
-  .uname { max-width: 72px; }
+  .sidebar, .page-head { display: none !important; }
 
-  .page-head { margin-bottom: 10px; align-items: center; flex-wrap: nowrap; gap: 8px; }
-  .page-head h1 {
-    font-size: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  .m-topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    flex: none; height: 54px; padding: 0 12px;
+    background: rgba(14, 10, 9, 0.92);
+    backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+    border-bottom: 1px solid rgba(251, 191, 36, 0.14);
+    z-index: 30;
   }
-  .page-head h1 .dim { font-size: 12px; }
-  .tagline { display: none; }
-  .pill { padding: 4px 10px; font-size: 11px; flex: none; }
+  .m-back-pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    height: 36px; padding: 0 10px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(251, 191, 36, 0.16);
+    color: var(--text); font-size: 12.5px; font-weight: 500; text-decoration: none;
+    touch-action: manipulation; flex-shrink: 0;
+  }
+  .m-top-title {
+    min-width: 0; flex: 1; text-align: center;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+  }
+  .m-top-title strong { font-size: 15px; font-weight: 700; line-height: 1.2; }
+  .m-top-status {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 10.5px; color: var(--muted); margin-top: 1px;
+  }
+  .m-top-status i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+  .m-top-status.ok i { background: #34d399; }
+  .m-top-status.running i { background: #f59e0b; }
+  .m-top-status.err i { background: #fb7185; }
 
-  .view.body { padding-right: 0; }
+  .m-avatar-btn {
+    width: 36px; height: 36px; border-radius: 50%; flex-shrink: 0;
+    border: 1.5px solid rgba(251, 191, 36, 0.34);
+    background: linear-gradient(135deg, #f59e0b, #ea580c);
+    color: #fffbeb; font-size: 14px; font-weight: 700;
+    display: grid; place-items: center; cursor: pointer; touch-action: manipulation;
+  }
 
-  .chat-empty { margin-top: 5vh; }
-  .ce-logo { width: 46px; height: 46px; border-radius: 14px; font-size: 20px; margin-bottom: 12px; }
+  .main {
+    flex: 1; min-height: 0;
+    padding: 10px 12px calc(68px + env(safe-area-inset-bottom));
+  }
+  .view.body { padding-right: 0; padding-bottom: 12px; }
+
+  .chat-empty { margin-top: 3vh; padding: 0 4px; }
+  .ce-logo { width: 46px; height: 46px; border-radius: 14px; font-size: 20px; margin-bottom: 10px; }
   .ce-title { font-size: 16px; }
-  .ce-sub { font-size: 11.5px; }
-  .chip { font-size: 12px; padding: 7px 11px; }
+  .ce-sub { font-size: 12px; }
+  .ce-chips { gap: 8px; margin-top: 14px; }
+  .chip { font-size: 12.5px; padding: 9px 13px; border-radius: 12px; touch-action: manipulation; }
 
-  .chat-stream { padding-bottom: 10px; }
+  .chat-stream { padding: 2px 0 10px; }
   .turn { margin-bottom: 14px; gap: 6px; }
-  .bubble-user { max-width: 88%; font-size: 13.5px; padding: 9px 13px; }
+  .bubble-user { max-width: 88%; font-size: 14px; padding: 10px 14px; }
 
-  .composer { padding-top: 8px; }
-  .composer-inner { padding: 8px 9px 9px; border-radius: 14px; }
+  .composer { padding-top: 6px; }
+  .composer-inner {
+    padding: 8px 10px 10px; border-radius: 16px;
+    background: rgba(24, 17, 14, 0.94); border: 1px solid rgba(251, 191, 36, 0.20);
+  }
   .dshint { display: none; }
   .ds-select { width: 100%; max-width: 100%; flex: 1; }
-  .send-btn { height: 42px; min-width: 74px; padding: 0 14px; font-size: 13.5px; }
-  .q-input :deep(.el-textarea__inner) { font-size: 16px; padding: 9px 11px; }
+  .q-input :deep(.el-textarea__inner) { font-size: 16px; padding: 9px 11px; border-radius: 11px; }
+  .send-btn { height: 44px; min-width: 76px; padding: 0 16px; font-size: 14px; border-radius: 11px; }
 
-  .hist-panel { padding: 13px 12px; }
+  .hist-panel { padding: 14px 12px; }
   .hist-tools { justify-content: space-between; width: 100%; }
   .hcards { display: flex; }
-  .dlg-foot .btn { flex: 1; }
-}
+  .dlg-foot .btn { flex: 1; height: 44px; }
 
-/* 窄屏手机（≤560px）：收紧导航条，让 4 个导航 + 改密/退出 一屏放下 */
-@media (max-width: 560px) {
-  .sidebar { gap: 2px; padding: 7px 8px; }
-  .nav-item { padding: 8px 9px; font-size: 12.5px; letter-spacing: 0; }
-  .nav-item.active { letter-spacing: 0; }
-  .portal-back { padding: 7px 8px; font-size: 12px; gap: 4px; }
-  .who { display: none; }
-  .side-user { padding: 0 0 0 6px; }
-  .user-links .linkbtn { padding: 3px 4px; font-size: 11.5px; }
+  /* 底部固定 App TabBar */
+  .m-tabbar {
+    display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 60;
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+    background: rgba(14, 10, 9, 0.94);
+    backdrop-filter: blur(22px); -webkit-backdrop-filter: blur(22px);
+    border-top: 1px solid rgba(251, 191, 36, 0.16);
+    box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.42);
+  }
+  .m-tab {
+    flex: 1; min-height: 46px; border: none; background: transparent;
+    color: var(--muted); border-radius: 12px; cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    font-size: 11px; font-weight: 500; touch-action: manipulation;
+    transition: color .15s, background .15s;
+  }
+  .m-tab svg { width: 20px; height: 20px; }
+  .m-tab.active { color: #fde68a; background: rgba(245, 158, 11, 0.13); font-weight: 650; }
+  .m-tab:active { transform: scale(0.95); }
+
+  /* 底部账号抽屉 Bottom Sheet */
+  .m-sheet-mask {
+    position: fixed; inset: 0; z-index: 120;
+    background: rgba(4, 3, 3, 0.72); backdrop-filter: blur(6px);
+    display: flex; align-items: flex-end;
+  }
+  .m-sheet {
+    width: 100%; border-radius: 22px 22px 0 0;
+    padding: 12px 16px calc(18px + env(safe-area-inset-bottom));
+    background: linear-gradient(165deg, #211713 0%, #140e0c 100%);
+    border-top: 1px solid rgba(251, 191, 36, 0.24);
+    box-shadow: 0 -20px 60px rgba(0, 0, 0, 0.65);
+  }
+  .m-sheet-handle {
+    width: 38px; height: 4px; border-radius: 999px;
+    background: rgba(251, 191, 36, 0.30); margin: 0 auto 14px;
+  }
+  .m-sheet-user {
+    display: flex; align-items: center; gap: 12px;
+    padding: 12px; border-radius: 14px; margin-bottom: 12px;
+    background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(251, 191, 36, 0.12);
+  }
+  .m-sheet-avatar {
+    width: 44px; height: 44px; border-radius: 50%; flex-shrink: 0;
+    background: linear-gradient(135deg, #f59e0b, #ea580c);
+    display: grid; place-items: center; font-size: 18px; font-weight: 700; color: #fffbeb;
+  }
+  .m-sheet-meta { display: flex; flex-direction: column; gap: 3px; }
+  .m-sheet-meta strong { font-size: 15.5px; color: var(--text); }
+  .m-sheet-meta span { font-size: 12px; color: var(--muted); }
+  .m-sheet-list {
+    border-radius: 14px; overflow: hidden; margin-bottom: 10px;
+    background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(251, 191, 36, 0.12);
+  }
+  .m-sheet-item {
+    width: 100%; min-height: 50px; padding: 0 14px;
+    display: flex; align-items: center; justify-content: space-between;
+    background: transparent; border: none; border-bottom: 1px solid rgba(251, 191, 36, 0.08);
+    color: var(--text); font-size: 14.5px; font-weight: 500; text-decoration: none;
+    cursor: pointer; touch-action: manipulation;
+  }
+  .m-sheet-item:last-child { border-bottom: none; }
+  .m-sheet-item.danger { color: #fda4af; }
+  .m-sheet-arrow { color: var(--muted); font-size: 18px; }
+  .m-sheet-cancel {
+    width: 100%; height: 46px; border-radius: 13px;
+    background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(251, 191, 36, 0.14);
+    color: var(--text); font-size: 14.5px; font-weight: 600; cursor: pointer;
+  }
 }
 </style>

@@ -22,7 +22,13 @@
     </template>
 
     <template v-else-if="ev.type === 'sql'">
-      <div class="ev-title">🧾 生成的 SQL</div>
+      <div class="ev-title">
+        <span>🧾 生成的 SQL</span>
+        <span v-if="!replay" class="sql-actions">
+          <button type="button" class="linkbtn" @click="$emit('export-csv', ev.sql)">📥 导出CSV</button>
+          <button type="button" class="linkbtn" @click="$emit('feedback', ev.sql)">👍 存入知识库</button>
+        </span>
+      </div>
       <pre class="sql">{{ ev.sql }}</pre>
     </template>
 
@@ -66,10 +72,11 @@ defineProps({
   // 历史回放时不显示确认按钮（令牌已失效）
   replay: { type: Boolean, default: false },
 })
-defineEmits(['confirm'])
+defineEmits(['confirm', 'export-csv', 'feedback'])
 </script>
 
 <style scoped>
+.sql-actions { margin-left: auto; display: inline-flex; gap: 10px; font-weight: 400; }
 .ev {
   border-radius: 14px; padding: 11px 14px;
   font-size: 13.5px; line-height: 1.65;
