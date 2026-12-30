@@ -81,9 +81,9 @@
           <div v-if="!messages.length && !running" class="chat-empty">
             <div class="ce-logo">N</div>
             <div class="ce-title">用中文提问，AI 自动写 SQL 并查库</div>
-            <div class="ce-sub">ReAct 推理过程实时可见 · 思考 → 调工具 → SQL → 结果</div>
+            <div class="ce-sub">{{ emptySub }}</div>
             <div class="ce-chips">
-              <button v-for="q in examples" :key="q" class="chip" @click="question = q">{{ q }}</button>
+              <button v-for="q in activeExamples" :key="q" class="chip" @click="question = q">{{ q }}</button>
             </div>
           </div>
 
@@ -118,7 +118,7 @@
               <el-select v-model="datasourceId" placeholder="默认数据源" clearable
                          size="small" class="ds-select" @focus="loadDatasources">
                 <el-option v-for="d in dsOptions" :key="d.id"
-                           :label="d.host === 'duckdb' ? `🦆 ${d.name}（DuckDB 文件）` : `${d.name}（${d.host}/${d.dbname}）`"
+                           :label="d.host === 'duckdb' ? `🦆 ${d.name}（DuckDB 文件）` : (d.is_public ? `🌟 ${d.name}（公共体验库）` : `${d.name}（${d.host}/${d.dbname}）`)"
                            :value="d.id" />
               </el-select>
               <button type="button" class="btn sm" :disabled="duckUploading" @click="triggerDuckUpload">
@@ -426,12 +426,39 @@ const status = computed(() => {
   if (agentReady.value === null) return { text: '检查中…', cls: '' }
   return { text: '服务正常', cls: 'ok' }
 })
-const examples = [
-  '查询工资大于 5000 的员工',
-  '统计各部门的平均薪资',
-  '按月份汇总支出金额',
-  '找出最近 7 天新增的记录',
-]
+const currentDs = computed(() => dsOptions.value.find((d) => d.id === datasourceId.value) || null)
+const emptySub = computed(() => {
+  const ds = currentDs.value
+  if (!ds) return '当前：默认企业示例库（员工/部门/项目）· 推理过程实时可见'
+  if (ds.host === 'duckdb') return `当前：🦆 ${ds.name}（DuckDB 嵌入式文件）· 点下方「表结构」可看全部字段`
+  if (ds.dbname === 'life_db') return '当前：🌟 生活数据测试库（账单/打卡/学习/求职/健康/书影音 6 表 + 2 视图）'
+  return `当前数据源：${ds.name}（${ds.dbname}）· 支持多轮追问与自动回问澄清`
+})
+const activeExamples = computed(() => {
+  const ds = currentDs.value
+  if (ds?.dbname === 'life_db') {
+    return [
+      '统计去年各月总支出与净储蓄',
+      '按分类汇总今年餐饮和交通花销',
+      '统计各学习方向的累计投入时长',
+      '查看求职投递的面试进度分布',
+      '按媒介类型统计看过的书影音数量',
+    ]
+  }
+  if (ds?.host === 'duckdb') {
+    return [
+      '先帮我概览一下当前文件里有哪些表和字段',
+      '统计主要分类字段的记录数量分布',
+      '找出数值最大的前 10 条记录',
+    ]
+  }
+  return [
+    '查询工资大于 5000 的员工',
+    '统计各部门的平均薪资',
+    '找出正在进行中的项目及预算',
+    '查询研发或 IT 部门薪资前 3 的员工',
+  ]
+})
 
 // ---- 查询（对话流） ----
 async function run() {

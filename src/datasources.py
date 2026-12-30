@@ -86,47 +86,65 @@ class DatasourceStore:
                  dbname, owner, datetime.now().isoformat(timespec="seconds")))
             return cur.lastrowid
 
+    PUBLIC_OWNER = "__public__"
+
     def list(self, owner: Optional[str] = None) -> List[dict]:
         """列表：★密码永不回显（只给掩码占位，前端也不该拿到密文）。
-        owner 给定只返回该用户的；None（admin 语义）返回全部。"""
+        owner 给定返回该用户的 + 全员公共只读体验库；None（admin 语义）返回全部。"""
         with self._conn() as conn:
             if owner is None:
                 rows = conn.execute(
                     "SELECT id, name, host, port, username, dbname, owner, "
                     "last_test_ok, last_test_msg, last_test_at, created_at "
-                    "FROM datasources ORDER BY id DESC").fetchall()
+                    "FROM datasources ORDER BY CASE WHEN owner=? THEN 0 ELSE 1 END, id DESC",
+                    (self.PUBLIC_OWNER,)).fetchall()
             else:
                 rows = conn.execute(
                     "SELECT id, name, host, port, username, dbname, owner, "
                     "last_test_ok, last_test_msg, last_test_at, created_at "
-                    "FROM datasources WHERE owner=? ORDER BY id DESC",
-                    (owner,)).fetchall()
+                    "FROM datasources WHERE owner=? OR owner=? "
+                    "ORDER BY CASE WHEN owner=? THEN 0 ELSE 1 END, id DESC",
+                    (owner, self.PUBLIC_OWNER, self.PUBLIC_OWNER)).fetchall()
         cols = ["id", "name", "host", "port", "username", "dbname", "owner",
                 "last_test_ok", "last_test_msg", "last_test_at", "created_at"]
         items = []
         for r in rows:
             d = dict(zip(cols, r))
             d["password_mask"] = "****"     # 明确占位，杜绝密文外泄
+            d["is_public"] = (d["owner"] == self.PUBLIC_OWNER)
             items.append(d)
         return items
 
     def get(self, ds_id: int, owner: Optional[str] = None) -> Optional[dict]:
-        """详情（含 password_enc，仅服务端内部用）；owner 给定则校验归属"""
+        """详情（含 password_enc，仅服务端内部用）；owner 给定允许读自己的与公共只读库"""
         with self._conn() as conn:
             if owner is None:
                 cur = conn.execute(
                     "SELECT * FROM datasources WHERE id=?", (ds_id,))
             else:
                 cur = conn.execute(
-                    "SELECT * FROM datasources WHERE id=? AND owner=?",
-                    (ds_id, owner))
+                    "SELECT * FROM datasources WHERE id=? AND (owner=? OR owner=?)",
+                    (ds_id, owner, self.PUBLIC_OWNER))
             row = cur.fetchone()
             if row is None:
                 return None
             cols = [d[0] for d in cur.description]
         return dict(zip(cols, row))          # 含 password_enc，仅服务端内部用
 
+    def count_by_owner(self, owner: str, host: Optional[str] = None) -> int:
+        with self._conn() as conn:
+            if host:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM datasources WHERE owner=? AND host=?",
+                    (owner, host)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM datasources WHERE owner=?",
+                    (owner,)).fetchone()
+            return int(row[0]) if row else 0
+
     def delete(self, ds_id: int, owner: Optional[str] = None) -> bool:
+        """删除：非 admin 仅可删除自己名下的，绝不可删除公共只读库"""
         with self._conn() as conn:
             if owner is None:
                 cur = conn.execute(

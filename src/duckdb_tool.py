@@ -11,13 +11,52 @@ import io
 import os
 import re
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Dict, Any, List, Tuple, Optional
 
 from .tools import validate_sql, enforce_row_limit
 
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 单文件上限 10 MB
-MAX_ROWS_PER_SHEET = 50000           # 单表最多导入 5 万行，防止小内存机器 OOM
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024         # 单文件上限 10 MB
+MAX_XLSX_UNZIPPED_BYTES = 50 * 1024 * 1024  # .xlsx 解压总大小上限 50 MB（防 Zip Bomb）
+MAX_GLOBAL_DUCKDB_BYTES = 200 * 1024 * 1024 # 全站 DuckDB 磁盘总配额 200 MB
+MAX_ROWS_PER_SHEET = 50000                  # 单表最多导入 5 万行，防止小内存机器 OOM
+
+# 拦截 DuckDB 外部文件读取/系统元信息/扩展加载类函数与语句（配合 enable_external_access=false 双重防线）
+_DUCKDB_FORBIDDEN_RE = re.compile(
+    r"\b("
+    r"read_csv|read_csv_auto|read_parquet|read_json|read_json_auto|read_ndjson|"
+    r"read_text|read_blob|read_xlsx|sniff_csv|glob|parquet_scan|sqlite_scan|"
+    r"duckdb_databases|duckdb_settings|duckdb_extensions|duckdb_secrets|"
+    r"httpfs|install|load|attach|detach|copy|pragma|call|export\s+database"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def duckdb_total_disk_bytes() -> int:
+    """统计当前 duckdb_files 目录总磁盘占用字节数"""
+    total = 0
+    for p in _duckdb_dir().glob("*.duckdb*"):
+        try:
+            total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def _check_xlsx_zip_bomb(file_bytes: bytes):
+    """校验 .xlsx 压缩包合法性与解压总大小，防 Zip Bomb 内存撑爆"""
+    try:
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+            infos = zf.infolist()
+            if len(infos) > 500:
+                raise ValueError("Excel 内部文件条目过多，疑似异常文件")
+            total_uncompressed = sum(info.file_size for info in infos)
+            if total_uncompressed > MAX_XLSX_UNZIPPED_BYTES:
+                raise ValueError("Excel 解压后超过 50MB 安全限制，已拒绝导入")
+    except zipfile.BadZipFile:
+        raise ValueError("无效的 .xlsx 文件（压缩结构损坏）")
 
 
 def _duckdb_dir() -> Path:
@@ -179,6 +218,7 @@ def import_file_to_duckdb(
             total_rows += len(typed_rows)
 
         else:  # .xlsx
+            _check_xlsx_zip_bomb(file_bytes)
             import openpyxl
 
             wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
@@ -278,6 +318,8 @@ class DuckDBQueryTool:
             return False
         try:
             self.connection = duckdb.connect(self.db_path, read_only=True)
+            # ★ 关键安全防线：彻底关闭外部文件/网络/扩展访问，杜绝 read_csv('/etc/passwd') 等越权读取
+            self.connection.execute("SET enable_external_access = false")
             return True
         except Exception as e:
             print(f"DuckDB 连接失败: {e}")
@@ -383,6 +425,15 @@ class DuckDBQueryTool:
         is_valid, err = validate_sql(sql)
         if not is_valid:
             return {"success": False, "error": err, "columns": [], "rows": [], "row_count": 0}
+        m_forb = _DUCKDB_FORBIDDEN_RE.search(sql or "")
+        if m_forb:
+            return {
+                "success": False,
+                "error": f"安全拦截：DuckDB 查询禁止使用外部读取或系统函数 ({m_forb.group(1)})",
+                "columns": [],
+                "rows": [],
+                "row_count": 0,
+            }
         if not self._ensure():
             return {"success": False, "error": "无法打开 DuckDB 数据文件", "columns": [], "rows": [], "row_count": 0}
 

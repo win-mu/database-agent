@@ -209,6 +209,8 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         app.state.reg_rate = {"ip": {}, "global": []}
         app.state.login_fail = {}
         app.state.login_fail_lock = threading.Lock()
+        app.state.duck_upload_rate = {}
+        app.state.duck_upload_lock = threading.Lock()
         # 记录 .env 默认数据源配置——查询不指定数据源时回到它
         app.state.default_db_config = getattr(app.state.agent, "db_tool", None)
         if app.state.default_db_config is not None:
@@ -700,6 +702,8 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         ds = app.state.datasources.get(ds_id, owner=_ds_scope(auth))
         if ds is None:
             raise HTTPException(404, "数据源不存在或无权访问")
+        if ds.get("owner") == DatasourceStore.PUBLIC_OWNER and auth.get("role") != "admin":
+            raise HTTPException(403, "公共只读体验库仅管理员可删除")
         if not app.state.datasources.delete(ds_id, owner=_ds_scope(auth)):
             raise HTTPException(404, "数据源不存在或无权访问")
         if ds.get("host") == "duckdb" and ds.get("dbname"):
@@ -1128,8 +1132,42 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         name: str = Form(default=""),
         auth: dict = Depends(current_auth),
     ):
-        """嵌入式 DuckDB：上传 .xlsx / .csv 零建库即传即查（不污染 MySQL）"""
-        from src.duckdb_tool import import_file_to_duckdb
+        """嵌入式 DuckDB：上传 .xlsx / .csv 零建库即传即查（含防刷限流、单人配额、全站磁盘封顶）"""
+        from src.duckdb_tool import (
+            import_file_to_duckdb,
+            duckdb_total_disk_bytes,
+            MAX_GLOBAL_DUCKDB_BYTES,
+        )
+
+        username = auth["username"]
+        role = auth.get("role", "user")
+
+        # 1) 全站磁盘总配额保护（默认 200 MB，防云服磁盘撑爆）
+        if duckdb_total_disk_bytes() >= MAX_GLOBAL_DUCKDB_BYTES:
+            raise HTTPException(507, "服务器临时文件分析存储空间已满，请联系管理员清理")
+
+        # 2) 单用户保留的 DuckDB 数据源数量配额
+        max_keep = 20 if role == "admin" else (2 if role == "demo" else 3)
+        cur_cnt = app.state.datasources.count_by_owner(username, host="duckdb")
+        if cur_cnt >= max_keep:
+            raise HTTPException(
+                400,
+                f"每人最多保留 {max_keep} 个 Excel/CSV 分析库（当前已有 {cur_cnt} 个），"
+                f"请先在「数据源」页面删除旧文件后再上传",
+            )
+
+        # 3) 滑动窗口频次限流（防脚本短时间高频上传刷 CPU）
+        max_per_hour = 60 if role == "admin" else 5
+        now_ts = time.time()
+        with app.state.duck_upload_lock:
+            hist = [t for t in app.state.duck_upload_rate.get(username, []) if now_ts - t < 3600]
+            if len(hist) >= max_per_hour:
+                raise HTTPException(
+                    429,
+                    f"上传过于频繁：每小时最多上传 {max_per_hour} 次，请稍后再试",
+                )
+            hist.append(now_ts)
+            app.state.duck_upload_rate[username] = hist
 
         raw = await file.read()
         fname = file.filename or "upload.csv"

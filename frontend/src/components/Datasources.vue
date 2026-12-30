@@ -5,7 +5,9 @@
         <h3>🔌 数据源 <span class="badge info">{{ items.length }}</span></h3>
         <button class="btn primary sm" @click="openForm">+ 添加数据源</button>
       </div>
-      <p class="hint tip">接入其他 MySQL 数据库（密码加密存储、永不回显；建议使用只读账号）</p>
+      <p class="hint tip">
+        没有公网 MySQL？① 对话页直接可用<b>默认库</b>与<b>🌟 公共只读体验库</b>；② 点对话页<b>「🦆 传 Excel/CSV 直查」</b>秒级分析本地表格（每人最多保留 3 个、每小时限 5 次）；③ 如需连接本机 MySQL，可通过 cpolar / ngrok / frp 内网穿透后填入公网地址（建议只读账号）。
+      </p>
 
       <div v-if="loading" class="empty">加载中…</div>
       <div v-else-if="!items.length" class="empty">还没有接入数据源，点右上角「+ 添加数据源」</div>
@@ -21,8 +23,11 @@
             </thead>
             <tbody>
               <tr v-for="row in items" :key="row.id">
-                <td class="name">{{ row.name }}</td>
-                <td class="mono">{{ row.host }}:{{ row.port }}</td>
+                <td class="name">
+                  {{ row.name }}
+                  <span v-if="row.is_public" class="badge ok" style="margin-left:6px">公共只读</span>
+                </td>
+                <td class="mono">{{ row.host === 'duckdb' ? 'DuckDB 本地文件' : `${row.host}:${row.port}` }}</td>
                 <td>{{ row.username }}</td>
                 <td class="mono">{{ row.dbname }}</td>
                 <td class="mono muted">****</td>
@@ -39,11 +44,12 @@
                   <button class="linkbtn" :disabled="testingId === row.id" @click="testOne(row)">
                     {{ testingId === row.id ? '测试中…' : '测试' }}
                   </button>
-                  <el-popconfirm title="删除该数据源？" @confirm="remove(row)">
+                  <el-popconfirm v-if="!row.is_public || isAdmin" title="删除该数据源？" @confirm="remove(row)">
                     <template #reference>
                       <button class="linkbtn danger">删除</button>
                     </template>
                   </el-popconfirm>
+                  <span v-else class="muted" style="font-size:12px">只读体验</span>
                 </td>
               </tr>
             </tbody>
@@ -54,7 +60,10 @@
         <div class="dcards">
           <div v-for="row in items" :key="row.id" class="dcard">
             <div class="dcard-top">
-              <span class="dcard-name">{{ row.name }}</span>
+              <span class="dcard-name">
+                {{ row.name }}
+                <span v-if="row.is_public" class="badge ok" style="margin-left:6px">公共只读</span>
+              </span>
               <span v-if="row.last_test_ok != null" class="badge" :class="row.last_test_ok ? 'ok' : 'err'">
                 {{ row.last_test_ok ? '连通' : '失败' }}
               </span>
@@ -69,7 +78,7 @@
               <button class="btn sm ghost" :disabled="testingId === row.id" @click="testOne(row)">
                 {{ testingId === row.id ? '测试中…' : '测试连接' }}
               </button>
-              <el-popconfirm title="删除该数据源？" @confirm="remove(row)">
+              <el-popconfirm v-if="!row.is_public || isAdmin" title="删除该数据源？" @confirm="remove(row)">
                 <template #reference>
                   <button class="btn sm danger">删除</button>
                 </template>
@@ -127,6 +136,7 @@ const emit = defineEmits(['changed'])
 
 const loading = ref(false)
 const items = ref([])
+const isAdmin = (localStorage.getItem('nl2sql_role') || '') === 'admin'
 const dlg = ref(false)
 const saving = ref(false)
 const testingId = ref(0)
