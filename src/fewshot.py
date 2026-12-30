@@ -106,10 +106,10 @@ def _get_store():
             path=os.getenv("CHROMA_DIR", "./chroma_db"))
         collection = client.get_or_create_collection(
             name="sql_examples", embedding_function=BigramEmbedding())
-        if collection.count() == 0:           # 幂等种子
+        if collection.count() == 0:           # 幂等种子（标记为 default 数据源）
             collection.add(
                 documents=[q for q, _ in FEW_SHOT_PAIRS],
-                metadatas=[{"sql": s} for _, s in FEW_SHOT_PAIRS],
+                metadatas=[{"sql": s, "ds": "default"} for _, s in FEW_SHOT_PAIRS],
                 ids=[f"ex{i}" for i in range(len(FEW_SHOT_PAIRS))],
             )
         _store = collection
@@ -127,24 +127,80 @@ def reset_store_for_test():
     _store, _store_failed = None, False
 
 
-def retrieve_examples(query: str, k: int = 3) -> Optional[List[Dict[str, Any]]]:
-    """检索与问题最相似的 k 条示例；任何失败返回 None（调用方回退静态）"""
+def add_verified_example(question: str, sql: str, datasource_key: str = "default") -> bool:
+    """人工反馈飞轮：将已验证通过的 (问题, SQL) 写入对应数据源的 Chroma 命名空间"""
+    collection = _get_store()
+    if collection is None:
+        return False
+    q = (question or "").strip()
+    s = (sql or "").strip()
+    if not q or not s:
+        return False
+    try:
+        doc_id = "fb_" + hashlib.md5(f"{datasource_key}:{q}".encode("utf-8")).hexdigest()[:16]
+        collection.upsert(
+            documents=[q],
+            metadatas=[{"sql": s, "ds": datasource_key or "default"}],
+            ids=[doc_id],
+        )
+        logger.info("Few-shot 反馈入库: ds=%s id=%s", datasource_key, doc_id)
+        return True
+    except Exception as e:
+        logger.warning("Few-shot 反馈写入失败: %s", e)
+        return False
+
+
+def retrieve_examples(query: str, k: int = 3,
+                      datasource_key: str = "default") -> Optional[List[Dict[str, Any]]]:
+    """按数据源隔离检索最相似的 k 条示例；非默认数据源绝不混入演示表示例"""
     collection = _get_store()
     if collection is None:
         return None
+    ds_key = datasource_key or "default"
     try:
-        res = collection.query(query_texts=[query], n_results=k)
+        res = collection.query(
+            query_texts=[query],
+            n_results=k,
+            where={"ds": ds_key},
+        )
         out = []
         for doc, meta in zip(res.get("documents", [[]])[0],
                              res.get("metadatas", [[]])[0]):
             out.append({"question": doc, "sql": meta.get("sql", "")})
-        return out or None
+        if out:
+            return out
+        # 兼容存量 Chroma 持久化库（历史种子 ex0..ex19 未写 ds 字段，where 过滤返回空而非抛异常）
+        if ds_key == "default":
+            res_all = collection.query(query_texts=[query], n_results=k)
+            fallback = [
+                {"question": doc, "sql": meta.get("sql", "")}
+                for doc, meta in zip(res_all.get("documents", [[]])[0],
+                                     res_all.get("metadatas", [[]])[0])
+                if meta.get("ds", "default") == "default"
+            ]
+            return fallback or None
+        return None
     except Exception as e:
-        logger.warning("few-shot 检索失败，回退静态: %s", e)
+        # 兼容老版本 Chroma 数据（历史种子未写 ds 字段）：仅在 default 时回退无过滤检索
+        if ds_key == "default":
+            try:
+                res = collection.query(query_texts=[query], n_results=k)
+                out = [
+                    {"question": doc, "sql": meta.get("sql", "")}
+                    for doc, meta in zip(res.get("documents", [[]])[0],
+                                         res.get("metadatas", [[]])[0])
+                    if meta.get("ds", "default") == "default"
+                ]
+                return out or None
+            except Exception:
+                pass
+        logger.warning("few-shot 检索失败(ds=%s): %s", ds_key, e)
         return None
 
 
 def render_examples(pairs) -> str:
     """示例列表 → 提示词片段（动态/静态同一渲染格式）"""
+    if not pairs:
+        return "（当前数据源暂无历史示例，请严格依据上方表结构生成标准 MySQL 查询）"
     blocks = [f"用户输入: {q}\n输出: {s}" for q, s in pairs]
     return "\n\n".join(blocks)

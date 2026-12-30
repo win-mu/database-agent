@@ -146,9 +146,48 @@ class DatasourceStore:
                  datetime.now().isoformat(timespec="seconds"), ds_id))
 
 
+def validate_datasource_host(host: str, is_admin: bool = False) -> tuple[bool, str]:
+    """SSRF 防护：普通用户禁止接入回环/私网/链路本地等内网地址，防端口探测与元数据泄露。
+    管理员或环境变量 ALLOW_PRIVATE_DATASOURCES=1 时允许内网地址。"""
+    import ipaddress
+    import socket
+
+    h = (host or "").strip()
+    if not h:
+        return False, "主机地址不能为空"
+    if is_admin or os.getenv("ALLOW_PRIVATE_DATASOURCES", "0") == "1":
+        return True, "ok"
+
+    lower = h.lower()
+    if lower in ("localhost", "mysql", "redis", "backend", "frontend", "metadata.google.internal"):
+        return False, "安全策略：普通用户禁止接入本机或内网服务地址"
+
+    try:
+        infos = socket.getaddrinfo(h, None)
+    except OSError:
+        # 无法解析时交由后续连接失败提示，不暴露内部 DNS 结构
+        return True, "ok"
+
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+            return False, "安全策略：普通用户禁止接入内网或回环地址（请联系管理员配置）"
+    return True, "ok"
+
+
 def test_connection(host: str, port: int, username: str,
-                    password: str, dbname: str) -> Dict[str, Any]:
-    """测试连接：连通 + 读 Schema 试算。返回 {ok, message, tables, columns}"""
+                    password: str, dbname: str,
+                    is_admin: bool = False) -> Dict[str, Any]:
+    """测试连接：SSRF 校验 → 连通 + 读 Schema 试算。返回 {ok, message, tables, columns}"""
+    ok, err_msg = validate_datasource_host(host, is_admin=is_admin)
+    if not ok:
+        return {"ok": False, "message": err_msg}
+
     import pymysql
     conn = None
     try:

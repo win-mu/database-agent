@@ -182,11 +182,10 @@ def validate_against_schema(sql: str, schema_map: Dict[str, Set[str]]) -> Tuple[
         if real not in schema_map:
             return False, f"表不存在: {t.name}"
 
-    # ② 查询别名收集（SELECT ... AS NM 的 NM 不是库字段）
+    # ② 查询别名收集（遍历所有 SELECT 节点，覆盖 CTE/子查询/UNION，防 AS 别名误杀）
     aliases: Set[str] = set()
-    select = tree if isinstance(tree, exp.Select) else tree.find(exp.Select)
-    if select is not None:
-        for p in select.expressions:
+    for sel in tree.find_all(exp.Select):
+        for p in sel.expressions:
             if isinstance(p, exp.Star):
                 continue
             a = str(getattr(p, "alias", "") or "")

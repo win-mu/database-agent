@@ -176,3 +176,68 @@ def make_db_name(username: str) -> str:
     safe_user = re.sub(r"[^A-Za-z0-9_]", "_", username)[:20] or "user"
     ts = datetime.now().strftime("%Y%m%d%H%M%S")
     return f"ingest_{safe_user}_{ts}"
+
+
+def _infer_col_type(values: List[str]) -> str:
+    """根据样例值自动推断安全 MySQL 字段类型（全部落在白名单内）"""
+    non_empty = [v.strip() for v in values if v is not None and str(v).strip() != ""]
+    if not non_empty:
+        return "VARCHAR(500)"
+    if all(re.match(r"^-?\d+$", v) for v in non_empty):
+        return "BIGINT"
+    if all(re.match(r"^-?\d+(?:\.\d+)?$", v) for v in non_empty):
+        return "DECIMAL(18,2)"
+    if all(re.match(r"^\d{4}-\d{2}-\d{2}$", v) for v in non_empty):
+        return "DATE"
+    if all(re.match(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}", v) for v in non_empty):
+        return "DATETIME"
+    if max(len(v) for v in non_empty) > 250:
+        return "TEXT"
+    return "VARCHAR(500)"
+
+
+def propose_from_csv(csv_text: str, table_name: str = "uploaded_data",
+                     max_rows: int = 500) -> Dict[str, Any]:
+    """将 CSV 文本安全解析并推断为白名单表结构提案（无需 LLM，零幻觉，最高 500 行）"""
+    import csv
+    import io
+
+    raw = (csv_text or "").lstrip("\ufeff").strip()
+    if not raw:
+        raise ValueError("CSV 内容为空")
+
+    reader = list(csv.reader(io.StringIO(raw)))
+    if len(reader) < 2:
+        raise ValueError("CSV 至少需要包含表头与 1 行数据")
+
+    headers = reader[0][:MAX_COLUMNS]
+    data_rows = reader[1:1 + max_rows]
+
+    safe_tname = re.sub(r"[^A-Za-z0-9_]", "_", (table_name or "uploaded_data").strip())[:50]
+    if not safe_tname or not safe_tname[0].isalpha():
+        safe_tname = "t_" + safe_tname
+
+    clean_cols = []
+    seen = set()
+    for idx, h in enumerate(headers):
+        orig = (h or "").strip()
+        cand = re.sub(r"[^A-Za-z0-9_]", "_", orig)[:50]
+        if not cand or not cand[0].isalpha():
+            cand = f"col_{idx + 1}"
+        while cand.lower() in seen:
+            cand = f"{cand}_{idx + 1}"
+        seen.add(cand.lower())
+        sample_vals = [r[idx] for r in data_rows if idx < len(r)]
+        clean_cols.append({
+            "name": cand,
+            "type": _infer_col_type(sample_vals),
+            "comment": orig[:100] if orig != cand else "",
+        })
+
+    clean_rows = []
+    col_n = len(clean_cols)
+    for r in data_rows:
+        padded = [("" if (i >= len(r) or r[i] is None) else str(r[i]).strip()) for i in range(col_n)]
+        clean_rows.append(padded)
+
+    return {"tables": [{"name": safe_tname, "columns": clean_cols, "rows": clean_rows}]}

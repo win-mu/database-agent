@@ -19,7 +19,22 @@ DANGEROUS_KEYWORDS = (
     "DROP", "DELETE", "UPDATE", "INSERT", "TRUNCATE",
     "ALTER", "CREATE", "GRANT", "REVOKE", "MERGE",
     "EXEC", "EXECUTE", "CALL", "LOCK",
+    "OUTFILE", "DUMPFILE", "LOAD_FILE", "SLEEP",
+    "BENCHMARK", "GET_LOCK", "RELEASE_LOCK",
+    "HANDLER", "PREPARE", "DEALLOCATE",
 )
+
+# 禁止访问的系统库（防止读取权限表/元信息泄露）
+_FORBIDDEN_SYSTEM_SCHEMAS = {
+    "information_schema", "mysql", "performance_schema", "sys",
+}
+
+# 禁止调用的危险函数（文件读写、延迟 DoS、系统命令）
+_FORBIDDEN_FUNCTIONS = {
+    "load_file", "load_extension", "sleep", "benchmark",
+    "get_lock", "release_lock", "is_free_lock", "is_used_lock",
+    "sys_eval", "sys_exec",
+}
 
 # AST 层禁止的语句节点（sqlglot 白名单的反面：出现即拒绝）
 # 用 getattr 构建，版本间不存在的类型自动跳过
@@ -29,45 +44,103 @@ _FORBIDDEN_AST_NODES = tuple(
         for name in (
             "Insert", "Update", "Delete", "Drop", "Alter", "Create",
             "Merge", "Grant", "Revoke", "TruncateTable", "Use", "Kill",
+            "Command", "Transaction", "Set", "Into", "LoadData",
+            "Pragma", "Attach", "Detach",
         )
     )
     if t is not None
 )
 
-DEFAULT_MAX_ROWS = 100   # 强制行数上限（MySQL: LIMIT n）
+# 允许的顶层查询节点白名单
+_ALLOWED_ROOT_NODES = tuple(
+    t for t in (
+        getattr(exp, name, None)
+        for name in ("Select", "Union", "Subquery")
+    )
+    if t is not None
+)
+
+DEFAULT_MAX_ROWS = int(os.getenv("SQL_MAX_ROWS", "100"))   # 强制行数上限（MySQL: LIMIT n）
+DEFAULT_READ_TIMEOUT = int(os.getenv("DB_READ_TIMEOUT", "15"))  # 单条查询读取超时（秒）
 
 
 def _validate_ast(sql: str) -> Tuple[bool, str]:
-    """AST 级校验（千问采纳项③）：解析成功 + 语句类型白名单
-    - 解析失败 → 拒绝（fail closed，交给模型重写）
-    - 遍历整棵树，出现 DML/DDL 节点 → 拒绝
+    """AST 级纵深校验：单语句 + 顶层只读白名单 + 禁止节点/系统库/危险函数
+    - 解析失败或多语句 → 拒绝（fail closed，交给模型重写）
+    - 遍历整棵树，出现 DML/DDL/INTO OUTFILE/系统库/危险函数 → 拒绝
     """
     try:
-        tree = sqlglot.parse_one(sql, dialect="mysql")
+        trees = [t for t in sqlglot.parse(sql, dialect="mysql") if t is not None]
     except Exception as e:
         return False, f"SQL无法解析(已拦截): {str(e)[:120]}"
-    if tree is None:
+    if not trees:
         return False, "SQL无法解析(已拦截)"
+    if len(trees) > 1:
+        return False, "不允许执行多条SQL语句"
+
+    tree = trees[0]
+    if _ALLOWED_ROOT_NODES and not isinstance(tree, _ALLOWED_ROOT_NODES):
+        return False, f"只允许只读SELECT查询，检测到: {type(tree).__name__}"
 
     for node in tree.walk():
         if isinstance(node, _FORBIDDEN_AST_NODES):
             return False, f"检测到禁止的语句类型: {type(node).__name__}"
+
+        # 拦截系统库与 sqlite 系统表
+        if isinstance(node, exp.Table):
+            db_name = str(node.db or "").strip().lower()
+            tbl_name = str(node.name or "").strip().lower()
+            if db_name in _FORBIDDEN_SYSTEM_SCHEMAS or tbl_name in _FORBIDDEN_SYSTEM_SCHEMAS:
+                return False, f"禁止访问系统库或元数据表: {db_name or tbl_name}"
+            if tbl_name.startswith("sqlite_"):
+                return False, f"禁止访问系统表: {tbl_name}"
+
+        # 拦截危险函数（如 SLEEP / BENCHMARK / LOAD_FILE）
+        if isinstance(node, (exp.Func, exp.Anonymous)):
+            fn_name = ""
+            if isinstance(node, exp.Anonymous):
+                fn_name = str(getattr(node, "name", "") or "").lower()
+            else:
+                try:
+                    fn_name = str(node.sql_name() or "").lower()
+                except Exception:
+                    fn_name = type(node).__name__.lower()
+            if fn_name in _FORBIDDEN_FUNCTIONS:
+                return False, f"禁止调用危险函数: {fn_name}"
+
     return True, "AST校验通过"
 
 
 def enforce_row_limit(sql: str, max_rows: int = DEFAULT_MAX_ROWS) -> str:
-    """AST 层强制行数上限：没有 LIMIT 的查询自动补 LIMIT n（MySQL 语法），
-    防止 SELECT * 拖垮内存。解析失败时原样返回（validate_sql 已先行拦截）。"""
+    """AST 层强制外层行数上限：
+    - 仅检查最外层 LIMIT（子查询里的 LIMIT 不能绕过外层保护）
+    - 缺失外层 LIMIT 时自动补 LIMIT max_rows
+    - 已有外层 LIMIT 但数值超过 max_rows 时强制封顶为 max_rows
+    """
     try:
         tree = sqlglot.parse_one(sql, dialect="mysql")
     except Exception:
         return sql
     if tree is None:
         return sql
-    # 已有上限：AST 里有 LIMIT 节点（子查询内的也算，宁可不加也不错加）
-    if tree.find(exp.Limit) is not None:
+
+    outer_limit = tree.args.get("limit")
+    if outer_limit is not None:
+        # 检查是否超过上限
+        try:
+            lim_expr = outer_limit.expression
+            if isinstance(lim_expr, exp.Literal) and lim_expr.is_int:
+                val = int(lim_expr.this)
+                if val > max_rows:
+                    tree.set("limit", exp.Limit(expression=exp.Literal.number(max_rows)))
+                    return tree.sql(dialect="mysql")
+        except Exception:
+            pass
         return sql
+
     try:
+        if isinstance(tree, (exp.Select, exp.Union)):
+            return tree.limit(max_rows).sql(dialect="mysql")
         base = tree.sql(dialect="mysql").rstrip().rstrip(";")
     except Exception:
         base = sql.strip().rstrip(";")
@@ -76,10 +149,14 @@ def enforce_row_limit(sql: str, max_rows: int = DEFAULT_MAX_ROWS) -> str:
 
 def validate_sql(sql: str) -> Tuple[bool, str]:
     """校验 SQL 是否为安全的只读查询，生成端与执行端共用同一校验。
-    三层防线：①基础门禁（空/多语句/只读开头）②AST 白名单 ③危险关键字兜底"""
+    三层防线：①基础门禁（空/多语句/只读开头）②AST 白名单与系统库/函数拦截 ③危险关键字兜底"""
+    raw = (sql or "").strip()
+    if not raw:
+        return False, "SQL语句为空"
+
     # ---- 门禁①：基础规则 ----
-    # 剥离字符串字面量与注释，避免 'DROP'、注释内容等造成误判
-    cleaned = re.sub(r"'[^']*'", "''", sql.strip())
+    # 剥离字符串字面量（兼容转义引号 \' 与 ''）与注释，避免字符串内容误判
+    cleaned = re.sub(r"'(?:\\.|''|[^'\\])*'", "''", raw)
     cleaned = re.sub(r"--[^\n]*", " ", cleaned)
     cleaned = re.sub(r"/\*.*?\*/", " ", cleaned, flags=re.DOTALL)
     cleaned = cleaned.strip().rstrip(";").strip()
@@ -92,8 +169,8 @@ def validate_sql(sql: str) -> Tuple[bool, str]:
     if not cleaned.upper().startswith(("SELECT", "WITH")):
         return False, "只允许SELECT查询语句"
 
-    # ---- 门禁②：AST 语法树白名单（拦截解析得出但语句类型非法的） ----
-    ok, msg = _validate_ast(cleaned)
+    # ---- 门禁②：AST 语法树白名单（使用原始 SQL 的去注释版，保证 AST 解析完整） ----
+    ok, msg = _validate_ast(raw.rstrip(";").strip())
     if not ok:
         return False, msg
 
@@ -113,26 +190,50 @@ class DatabaseQueryTool:
         self.connection = None
 
     def connect(self) -> bool:
-        """连接到 MySQL 数据库"""
+        """连接到 MySQL 数据库（带读写超时与会话只读/执行时间保护）"""
         try:
             self.connection = pymysql.connect(
                 host=self.config.host,
-                port=self.config.port,
+                port=int(self.config.port),
                 user=self.config.username,
                 password=self.config.password,
                 database=self.config.database,
                 charset="utf8mb4",
                 connect_timeout=5,
+                read_timeout=DEFAULT_READ_TIMEOUT,
+                write_timeout=10,
             )
+            # 尽力开启会话级只读与最大执行时间保护（部分旧版 MySQL/代理不支持则静默跳过）
+            try:
+                with self.connection.cursor() as cur:
+                    cur.execute("SET SESSION TRANSACTION READ ONLY")
+                    cur.execute(f"SET SESSION MAX_EXECUTION_TIME = {DEFAULT_READ_TIMEOUT * 1000}")
+            except Exception:
+                pass
             return True
         except Exception as e:
             print(f"数据库连接失败: {e}")
+            self.connection = None
             return False
+
+    def _ensure_connected(self) -> bool:
+        """确保连接存活（断线自动重连，避免 2006 MySQL server has gone away）"""
+        if self.connection is None:
+            return self.connect()
+        try:
+            self.connection.ping(reconnect=True)
+            return True
+        except Exception:
+            self.disconnect()
+            return self.connect()
 
     def disconnect(self):
         """断开数据库连接"""
         if self.connection:
-            self.connection.close()
+            try:
+                self.connection.close()
+            except Exception:
+                pass
             self.connection = None
 
     def execute_query(self, sql: str) -> Dict[str, Any]:
@@ -141,18 +242,17 @@ class DatabaseQueryTool:
         if not is_valid:
             return {"success": False, "error": f"SQL校验失败: {msg}", "sql": sql}
 
-        # AST 层强制行数上限：缺 LIMIT 的自动补 LIMIT 100（MySQL语法）
+        # AST 层强制外层行数上限：缺 LIMIT 自动补，超上限强制封顶
         sql = enforce_row_limit(sql)
 
-        if not self.connection:
-            if not self.connect():
-                return {"success": False, "error": "无法连接到数据库"}
+        if not self._ensure_connected():
+            return {"success": False, "error": "无法连接到数据库"}
 
         try:
             cursor = self.connection.cursor()
             cursor.execute(sql.strip().rstrip(";").strip())
 
-            columns = [col[0] for col in cursor.description]
+            columns = [col[0] for col in (cursor.description or [])]
             rows = cursor.fetchall()
 
             cursor.close()
@@ -171,14 +271,13 @@ class DatabaseQueryTool:
     def _schema_cache_key(self) -> str:
         """Schema 缓存键：按 连接目标+库名 隔离（不同库不串缓存）"""
         c = self.config
-        return f"cache:schema:{c.host}:{c.port}:{c.database}"
+        return f"cache:schema:v2:{c.host}:{c.port}:{c.database}"
 
     def get_schema_map(self) -> dict:
         """获取结构化 Schema：{表名小写: {字段名小写}} —— 供字段一致性校验用
         （与 get_schema_info 的文本版同源：都查 information_schema）"""
-        if not self.connection:
-            if not self.connect():
-                return {}
+        if not self._ensure_connected():
+            return {}
         try:
             cursor = self.connection.cursor()
             cursor.execute("""
@@ -197,7 +296,7 @@ class DatabaseQueryTool:
             return {}
 
     def get_schema_info(self) -> str:
-        """获取数据库表结构信息（MySQL: information_schema）
+        """获取数据库表结构信息（单次聚合查询：含表注释、列注释、主键与外键关系）
         带 Redis 缓存：表结构变化不频繁，查一次缓存 TTL 秒数，
         省去每轮 ReAct 都读系统表的开销；Redis 故障自动降级直查。"""
         ttl = int(os.getenv("SCHEMA_CACHE_TTL", "300"))
@@ -206,46 +305,129 @@ class DatabaseQueryTool:
         if isinstance(cached, str) and cached:
             return cached
 
-        if not self.connection:
-            if not self.connect():
-                return "无法连接到数据库"
+        if not self._ensure_connected():
+            return "无法连接到数据库"
 
         try:
             cursor = self.connection.cursor()
 
-            # 当前库的全部表（information_schema = MySQL 的"元数据中心"）
+            # 1) 表注释（单次查询）
             cursor.execute("""
-                SELECT table_name
+                SELECT table_name, COALESCE(table_comment, '')
                 FROM information_schema.tables
                 WHERE table_schema = DATABASE()
                 ORDER BY table_name
             """)
-            tables = [row[0] for row in cursor.fetchall()]
+            table_comments = {row[0]: str(row[1] or "").strip() for row in cursor.fetchall()}
 
-            schema_info = []
-            for table in tables:
-                # 参数化查询表名（防注入，也自动处理大小写）
+            # 2) 所有列及注释/主键标记（单次查询，消除 N+1）
+            cursor.execute("""
+                SELECT table_name, column_name, data_type, is_nullable,
+                       column_key, COALESCE(column_comment, '')
+                FROM information_schema.columns
+                WHERE table_schema = DATABASE()
+                ORDER BY table_name, ordinal_position
+            """)
+            cols_by_table: Dict[str, list] = {}
+            for tbl, col, dtype, nullable, ckey, comment in cursor.fetchall():
+                flags = [dtype]
+                if ckey == "PRI":
+                    flags.append("PK")
+                if nullable != "YES":
+                    flags.append("NOT NULL")
+                desc = f"{col} ({' '.join(flags)})"
+                c_str = str(comment or "").strip()
+                if c_str:
+                    desc += f" /* {c_str[:60]} */"
+                cols_by_table.setdefault(tbl, []).append(desc)
+
+            # 3) 外键关联关系（辅助模型正确 JOIN）
+            fk_lines = []
+            try:
                 cursor.execute("""
-                    SELECT column_name, data_type, is_nullable
-                    FROM information_schema.columns
-                    WHERE table_schema = DATABASE() AND table_name = %s
-                    ORDER BY ordinal_position
-                """, (table,))
-                columns = cursor.fetchall()
-
-                col_desc = ", ".join([
-                    f"{col[0]} ({col[1]}{'' if col[2] == 'YES' else ' NOT NULL'})"
-                    for col in columns
-                ])
-                schema_info.append(f"表 {table}: {col_desc}")
+                    SELECT table_name, column_name, referenced_table_name, referenced_column_name
+                    FROM information_schema.key_column_usage
+                    WHERE table_schema = DATABASE()
+                      AND referenced_table_name IS NOT NULL
+                    ORDER BY table_name, column_name
+                """)
+                for t, c, rt, rc in cursor.fetchall():
+                    fk_lines.append(f"  {t}.{c} -> {rt}.{rc}")
+            except Exception:
+                pass
 
             cursor.close()
+
+            schema_info = []
+            for table, cols in cols_by_table.items():
+                t_comment = table_comments.get(table, "")
+                header = f"表 {table}" + (f" ({t_comment[:60]})" if t_comment else "")
+                schema_info.append(f"{header}: " + ", ".join(cols))
+
+            if fk_lines:
+                schema_info.append("外键关联:\n" + "\n".join(fk_lines))
+
             result = "\n".join(schema_info)
             # 只缓存成功结果；失败不缓存（修好库立即生效）
-            cache_set(self._schema_cache_key, result, ttl=ttl)
+            if result:
+                cache_set(self._schema_cache_key, result, ttl=ttl)
             return result
         except Exception as e:
             return f"获取表结构失败: {e}"
+
+    def get_schema_structured(self) -> Dict[str, Any]:
+        """获取结构化 Schema（供前端交互式 Schema 浏览器与 ER 图展示）"""
+        if not self._ensure_connected():
+            return {"tables": [], "foreign_keys": [], "error": "无法连接到数据库"}
+        try:
+            cursor = self.connection.cursor()
+            cursor.execute("""
+                SELECT table_name, COALESCE(table_comment, '')
+                FROM information_schema.tables
+                WHERE table_schema = DATABASE()
+                ORDER BY table_name
+            """)
+            table_comments = {row[0]: str(row[1] or "").strip() for row in cursor.fetchall()}
+
+            cursor.execute("""
+                SELECT table_name, column_name, data_type, is_nullable,
+                       column_key, COALESCE(column_comment, '')
+                FROM information_schema.columns
+                WHERE table_schema = DATABASE()
+                ORDER BY table_name, ordinal_position
+            """)
+            tables_map: Dict[str, dict] = {}
+            for tbl, col, dtype, nullable, ckey, comment in cursor.fetchall():
+                t_obj = tables_map.setdefault(tbl, {
+                    "name": tbl,
+                    "comment": table_comments.get(tbl, ""),
+                    "columns": [],
+                })
+                t_obj["columns"].append({
+                    "name": col,
+                    "type": dtype,
+                    "nullable": nullable == "YES",
+                    "primary_key": ckey == "PRI",
+                    "comment": str(comment or "").strip(),
+                })
+
+            fks = []
+            try:
+                cursor.execute("""
+                    SELECT table_name, column_name, referenced_table_name, referenced_column_name
+                    FROM information_schema.key_column_usage
+                    WHERE table_schema = DATABASE()
+                      AND referenced_table_name IS NOT NULL
+                    ORDER BY table_name, column_name
+                """)
+                for t, c, rt, rc in cursor.fetchall():
+                    fks.append({"table": t, "column": c, "ref_table": rt, "ref_column": rc})
+            except Exception:
+                pass
+            cursor.close()
+            return {"tables": list(tables_map.values()), "foreign_keys": fks}
+        except Exception as e:
+            return {"tables": [], "foreign_keys": [], "error": str(e)}
 
 
 class SQLGeneratorTool:
@@ -272,15 +454,19 @@ class SQLGeneratorTool:
 现在，请根据用户的自然语言输入生成对应的SQL语句。
 """
 
-    def generate_sql(self, natural_query: str, schema_info: str) -> str:
-        """生成SQL语句（动态Few-shot：优先向量检索相似示例，失败回退静态）"""
+    def generate_sql(self, natural_query: str, schema_info: str,
+                     datasource_key: str = "default") -> str:
+        """生成SQL语句（按数据源隔离的动态Few-shot：非默认数据源绝不混入演示表示例）"""
         from .fewshot import FEW_SHOT_PAIRS, retrieve_examples, render_examples
 
-        examples_text = render_examples(FEW_SHOT_PAIRS)      # 静态兜底
-        hits = retrieve_examples(natural_query, k=3)          # 动态检索（内部全降级保护）
+        ds_key = datasource_key or "default"
+        hits = retrieve_examples(natural_query, k=3, datasource_key=ds_key)
         if hits:
-            examples_text = render_examples(
-                [(h["question"], h["sql"]) for h in hits])
+            examples_text = render_examples([(h["question"], h["sql"]) for h in hits])
+        elif ds_key == "default":
+            examples_text = render_examples(FEW_SHOT_PAIRS)
+        else:
+            examples_text = render_examples([])
 
         prompt = self.system_prompt.format(
             schema_info=schema_info, examples=examples_text)

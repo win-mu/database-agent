@@ -35,6 +35,8 @@ import logging
 import os
 import threading
 import time
+import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from ipaddress import ip_address, ip_network
@@ -51,6 +53,8 @@ from pydantic import BaseModel, Field
 from src.store import HistoryStore
 from src.datasources import DatasourceStore, test_connection as ds_test_connection
 from src.users import UserStore
+from src.guestbook import GuestbookStore
+from src.semantic_layer import SemanticAndSavedStore
 
 load_dotenv()
 
@@ -196,6 +200,11 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             logger.info("已播种 admin 账号: %s（口令来自 .env）", AUTH_USERNAME)
         app.state.history = HistoryStore(db_path)
         app.state.datasources = DatasourceStore(db_path)
+        app.state.guestbook = GuestbookStore(db_path)
+        app.state.semantic = SemanticAndSavedStore(db_path)
+        # 多轮对话上下文缓存（LRU 封顶 500 会话防内存泄漏）：(username, conversation_id) -> 最近5轮 (question, sql)
+        app.state.conv_ctx = OrderedDict()
+        app.state.conv_ctx_lock = threading.Lock()
         # 注册与登录防爆破限流状态（内存滑动窗口，重启清零）
         app.state.reg_rate = {"ip": {}, "global": []}
         app.state.login_fail = {}
@@ -213,6 +222,7 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
     class QueryReq(BaseModel):
         question: str = Field(min_length=1, max_length=500)
         datasource_id: Optional[int] = None   # None = 用 .env 默认数据源
+        conversation_id: Optional[str] = Field(default=None, max_length=64)  # 多轮追问会话ID
 
     class LoginReq(BaseModel):
         username: str
@@ -254,11 +264,15 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
     class AdminResetPwdReq(BaseModel):
         new_password: str = Field(min_length=6, max_length=128)
 
+    class GuestbookPostReq(BaseModel):
+        content: str = Field(min_length=1, max_length=500)
+
     # ================= JWT =================
     def issue_token(username: str, role: str = "user") -> str:
         payload = {
             "sub": username,
             "role": role,
+            "jti": uuid.uuid4().hex,
             "exp": datetime.utcnow() + timedelta(minutes=JWT_EXPIRE_MIN),
         }
         return pyjwt.encode(payload, JWT_SECRET, algorithm="HS256")
@@ -280,7 +294,14 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             raise HTTPException(401, "账号不存在或已失效")
         if status.get("disabled"):
             raise HTTPException(403, "账号已被禁用")
-        return {"username": status["username"], "role": status["role"]}
+        exp_ts = int(payload.get("exp") or 0)
+        session_key = payload.get("jti") or f"{status['username']}:{exp_ts}"
+        return {
+            "username": status["username"],
+            "role": status["role"],
+            "session_key": session_key,
+            "exp": exp_ts,
+        }
 
     def current_user(request: Request) -> str:
         """只要用户名的兼容依赖（日志用）"""
@@ -465,40 +486,56 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         ds_store: DatasourceStore = app.state.datasources
         question = req.question.strip()
         ds_id = req.datasource_id
+        conv_id = (req.conversation_id or "").strip()
         username = auth["username"]
+        ds_key_for_ctx = f"ds_{ds_id}" if ds_id is not None else "default"
+
+        # 拼接多轮会话上下文 + 语义层字典（若存在）
+        enriched_question = question
+        extra_blocks = []
+        sem_ctx = app.state.semantic.render_prompt_context(ds_key_for_ctx)
+        if sem_ctx:
+            extra_blocks.append(sem_ctx)
+        if conv_id:
+            with app.state.conv_ctx_lock:
+                prev_turns = list(app.state.conv_ctx.get((username, conv_id), []))
+            if prev_turns:
+                lines = ["# 前置多轮对话上下文（如本轮是追问/筛选/排序，请基于上轮SQL增量调整）:"]
+                for idx, (pq, psql) in enumerate(prev_turns[-3:], 1):
+                    lines.append(f"{idx}. 问题: {pq} | SQL: {psql}")
+                extra_blocks.append("\n".join(lines))
+        if extra_blocks:
+            enriched_question = "\n\n".join(extra_blocks) + f"\n\n# 当前问题:\n{question}"
         # 非 admin 只能用自己名下的数据源；admin 可用全部
         ds_owner = None if auth["role"] == "admin" else username
 
-        def switch_datasource() -> Optional[str]:
-            """在锁内切换数据源；返回 None=成功，否则返回错误信息。
-            换库必须同步重置 Schema 缓存——表结构是上一个库的。"""
-            if agent is None or not hasattr(agent, "db_tool"):
-                return None
+        def resolve_target_config():
+            """解析本次查询目标数据源配置，返回 (target_cfg, err)"""
             if ds_id is None:
-                # 回到 .env 默认数据源
-                target_cfg = app.state.default_db_config
-            else:
-                ds = ds_store.get(ds_id, owner=ds_owner)
-                if ds is None:
-                    return "数据源不存在或无权访问"
-                try:
-                    password = DatasourceStore.decrypt(ds["password_enc"])
-                except ValueError as e:
-                    return str(e)
-                target_cfg = _build_config_from_ds(ds, password)
+                return app.state.default_db_config, None
+            ds = ds_store.get(ds_id, owner=ds_owner)
+            if ds is None:
+                return None, "数据源不存在或无权访问"
+            try:
+                password = DatasourceStore.decrypt(ds["password_enc"])
+            except ValueError as e:
+                return None, str(e)
+            return _build_config_from_ds(ds, password), None
 
+        def switch_datasource_legacy(target_cfg) -> Optional[str]:
+            """兼容测试替身（无 fork 方法）时的锁内切库"""
+            if agent is None or not hasattr(agent, "db_tool") or target_cfg is None:
+                return None
             cur = agent.db_tool.config
             changed = (cur.host != target_cfg.host or
                        int(cur.port) != int(target_cfg.port) or
                        cur.database != target_cfg.database or
                        cur.username != target_cfg.username)
             if changed:
-                agent.db_tool.disconnect()        # 断开旧库连接
+                agent.db_tool.disconnect()
                 agent.db_tool.config = target_cfg
-                agent.schema_cache = None         # Schema 属于上一个库
+                agent.schema_cache = None
                 agent.schema_map = None
-                logger.info("数据源切换 -> %s:%s/%s",
-                            target_cfg.host, target_cfg.port, target_cfg.database)
             return None
 
         def event_stream():
@@ -508,25 +545,35 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
                 events.append(ev)
                 return sse(ev.get("type", "message"), ev)
 
+            session_agent = None
             try:
                 if agent is None:
                     yield push({"type": "error",
                                 "message": f"Agent未初始化: {agent_error}"})
                 else:
-                    with lock:                      # 串行化，防执行历史交叉污染
-                        err = switch_datasource()   # 锁内切库，与 run_stream 串行
-                        if err:
-                            yield push({"type": "error",
-                                        "message": f"数据源错误: {err}"})
-                        else:
-                            for ev in agent.run_stream(question):
+                    target_cfg, err = resolve_target_config()
+                    if err:
+                        yield push({"type": "error",
+                                    "message": f"数据源错误: {err}"})
+                    elif hasattr(agent, "fork"):
+                        # ★ 并发无锁：每请求独立 Agent 实例与独立数据库连接 + 按数据源隔离 Few-shot
+                        session_agent = agent.fork(db_config=target_cfg, datasource_key=ds_key_for_ctx)
+                        for ev in session_agent.run_stream(enriched_question, owner=username):
+                            yield push(ev)
+                    else:
+                        # 兼容 FakeAgent 单元测试替身
+                        with lock:
+                            switch_datasource_legacy(target_cfg)
+                            for ev in agent.run_stream(enriched_question):
                                 yield push(ev)
                 # 终态由 run_stream 保证（finish/error）
             except Exception:
                 logger.exception("查询流异常")
                 yield push({"type": "error", "message": "查询服务异常，请稍后重试"})
             finally:
-                # 落历史 + 结构化日志：有事件就存（含客户端中途断开的部分记录）
+                if session_agent is not None and hasattr(session_agent, "db_tool"):
+                    session_agent.db_tool.disconnect()
+                # 落历史 + 结构化日志 + 多轮上下文记录
                 if events:
                     try:
                         finish = next((e for e in reversed(events)
@@ -535,6 +582,20 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
                                        if e.get("type") == "sql"), None)
                         res_ev = next((e for e in events
                                        if e.get("type") == "result"), None)
+                        if conv_id and sql_ev and sql_ev.get("sql"):
+                            with app.state.conv_ctx_lock:
+                                key = (username, conv_id)
+                                buf = app.state.conv_ctx.get(key)
+                                if buf is None:
+                                    buf = []
+                                    app.state.conv_ctx[key] = buf
+                                else:
+                                    app.state.conv_ctx.move_to_end(key)
+                                buf.append((question, sql_ev.get("sql")))
+                                if len(buf) > 5:
+                                    del buf[:-5]
+                                while len(app.state.conv_ctx) > 500:
+                                    app.state.conv_ctx.popitem(last=False)
                         store.save(
                             question=question,
                             answer=finish.get("answer") if finish else None,
@@ -579,9 +640,10 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
 
     @app.post("/api/datasources")
     def datasource_create(req: DatasourceReq, auth: dict = Depends(current_auth)):
-        """添加数据源：先测试连通（连不上不入库），密码 Fernet 加密落库"""
+        """添加数据源：SSRF 校验 + 先测试连通（连不上不入库），密码 Fernet 加密落库"""
+        is_admin = auth.get("role") == "admin"
         result = ds_test_connection(req.host, req.port, req.username,
-                                    req.password, req.dbname)
+                                    req.password, req.dbname, is_admin=is_admin)
         if not result["ok"]:
             raise HTTPException(400, result["message"])
         ds_id = app.state.datasources.create(
@@ -604,8 +666,9 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             password = DatasourceStore.decrypt(ds["password_enc"])
         except ValueError as e:
             raise HTTPException(400, str(e))
+        is_admin = auth.get("role") == "admin"
         result = ds_test_connection(ds["host"], ds["port"], ds["username"],
-                                    password, ds["dbname"])
+                                    password, ds["dbname"], is_admin=is_admin)
         app.state.datasources.record_test(ds_id, result["ok"], result["message"])
         return {"id": ds_id, **result}
 
@@ -618,12 +681,21 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
 
     @app.post("/api/confirm")
     def confirm(req: ConfirmReq, auth: dict = Depends(current_auth)):
-        """人工确认闸门：前端拿 sql_preview 里的 confirm_id 来批准/取消执行。
-        SSE 是单向的——确认走独立 HTTP 通道，置位 Event 唤醒等待中的生成器。"""
+        """人工确认闸门：校验归属人后置位 Event 唤醒等待中的生成器。"""
         agent = app.state.agent
         if agent is None:
             raise HTTPException(400, "Agent未初始化")
-        if not agent.confirm(req.confirm_id, req.approve):
+        if hasattr(agent, "confirm_for_user"):
+            status = agent.confirm_for_user(
+                req.confirm_id, req.approve,
+                username=auth["username"],
+                is_admin=(auth.get("role") == "admin"),
+            )
+            if status == "forbidden":
+                raise HTTPException(403, "无权操作他人的确认请求")
+            if status != "ok":
+                raise HTTPException(404, "确认令牌不存在或已过期")
+        elif not agent.confirm(req.confirm_id, req.approve):
             raise HTTPException(404, "确认令牌不存在或已过期")
         logger.info("确认回执: id=%s approve=%s by %s",
                     req.confirm_id, req.approve, auth["username"])
@@ -829,6 +901,227 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
             raise HTTPException(404 if msg == "用户不存在" else 400, msg)
         logger.info("管理员删除账号: %s by %s", username, admin["username"])
         return {"ok": True, "message": msg}
+
+    # ================= 平台留言板（纯文本≤100字、上限50条、每周自动清空） =================
+    @app.get("/api/guestbook")
+    def list_guestbook(auth: dict = Depends(current_auth)):
+        return app.state.guestbook.list_messages(
+            username=auth["username"],
+            role=auth["role"],
+            session_key=auth["session_key"],
+        )
+
+    @app.post("/api/guestbook")
+    def create_guestbook(req: GuestbookPostReq, auth: dict = Depends(current_auth)):
+        code, payload = app.state.guestbook.add_message(
+            username=auth["username"],
+            role=auth["role"],
+            session_key=auth["session_key"],
+            exp_ts=auth["exp"],
+            raw_content=req.content,
+        )
+        if code != 200:
+            raise HTTPException(code, payload.get("detail", "留言失败"))
+        return payload
+
+    @app.delete("/api/guestbook")
+    def clear_guestbook(admin: dict = Depends(require_admin)):
+        deleted = app.state.guestbook.clear_all()
+        logger.info("管理员清空留言板: %s 条 by %s", deleted, admin["username"])
+        return {"ok": True, "deleted": deleted}
+
+    # ================= P1 新增：Schema 浏览器 / CSV 导出 / Few-shot 反馈 =================
+    class ExportReq(BaseModel):
+        sql: str = Field(min_length=6, max_length=8000)
+        datasource_id: Optional[int] = None
+
+    class FeedbackReq(BaseModel):
+        question: str = Field(min_length=1, max_length=500)
+        sql: str = Field(min_length=6, max_length=8000)
+        datasource_id: Optional[int] = None
+
+    def _resolve_ds_config(ds_id: Optional[int], auth: dict):
+        if ds_id is None:
+            return app.state.default_db_config
+        ds = app.state.datasources.get(ds_id, owner=_ds_scope(auth))
+        if ds is None:
+            raise HTTPException(404, "数据源不存在或无权访问")
+        try:
+            pwd = DatasourceStore.decrypt(ds["password_enc"])
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return _build_config_from_ds(ds, pwd)
+
+    @app.get("/api/schema")
+    def get_schema_browser(datasource_id: Optional[int] = None,
+                           auth: dict = Depends(current_auth)):
+        """返回当前数据源的结构化表/字段/注释/外键信息，供前端 Schema 浏览器与 ER 图展示"""
+        from src.tools import DatabaseQueryTool
+        cfg = _resolve_ds_config(datasource_id, auth)
+        if cfg is None:
+            raise HTTPException(400, "默认数据源未初始化")
+        tool = DatabaseQueryTool(cfg)
+        try:
+            data = tool.get_schema_structured()
+            if data.get("error"):
+                raise HTTPException(500, data["error"])
+            return data
+        finally:
+            tool.disconnect()
+
+    @app.post("/api/export")
+    def export_query_csv(req: ExportReq, auth: dict = Depends(current_auth)):
+        """安全导出只读 SQL 查询结果为 UTF-8 BOM CSV（Excel 直接打开无乱码，上限 5000 行）"""
+        import csv
+        import io
+        from src.tools import DatabaseQueryTool, validate_sql, enforce_row_limit
+
+        ok, msg = validate_sql(req.sql)
+        if not ok:
+            raise HTTPException(400, f"SQL校验失败: {msg}")
+        export_limit = int(os.getenv("EXPORT_MAX_ROWS", "5000"))
+        safe_sql = enforce_row_limit(req.sql, max_rows=export_limit)
+        cfg = _resolve_ds_config(req.datasource_id, auth)
+        if cfg is None:
+            raise HTTPException(400, "默认数据源未初始化")
+        tool = DatabaseQueryTool(cfg)
+        try:
+            res = tool.execute_query(safe_sql)
+        finally:
+            tool.disconnect()
+        if not res.get("success"):
+            raise HTTPException(400, res.get("error", "导出查询失败"))
+
+        buf = io.StringIO()
+        buf.write("\ufeff")
+        writer = csv.writer(buf)
+        writer.writerow(res.get("columns", []))
+        for row in res.get("rows", []):
+            writer.writerow(["" if c is None else str(c) for c in row])
+        buf.seek(0)
+        filename = f"query_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        return StreamingResponse(
+            iter([buf.getvalue()]),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.post("/api/feedback")
+    def submit_feedback(req: FeedbackReq, auth: dict = Depends(current_auth)):
+        """人工反馈飞轮：校验 SQL 合规后，将已验证的 (问题, SQL) 写入对应数据源 Few-shot 知识库"""
+        from src.tools import validate_sql
+        from src.fewshot import add_verified_example
+
+        ok, msg = validate_sql(req.sql)
+        if not ok:
+            raise HTTPException(400, f"SQL校验失败: {msg}")
+        ds_key = f"ds_{req.datasource_id}" if req.datasource_id is not None else "default"
+        saved = add_verified_example(req.question, req.sql, datasource_key=ds_key)
+        logger.info("Few-shot反馈: ds=%s saved=%s by %s", ds_key, saved, auth["username"])
+        return {"ok": True, "saved": saved, "datasource_key": ds_key}
+
+    # ================= P2 新增：CSV 一键建表 / 语义层字典 / 收藏查询 =================
+    class CsvUploadReq(BaseModel):
+        csv_text: str = Field(min_length=5, max_length=500000)
+        table_name: str = Field(default="uploaded_data", min_length=1, max_length=50)
+
+    class SemanticRuleReq(BaseModel):
+        datasource_id: Optional[int] = None
+        term: str = Field(min_length=1, max_length=80)
+        definition: str = Field(min_length=1, max_length=500)
+        sql_hint: str = Field(default="", max_length=500)
+
+    class SavedQueryReq(BaseModel):
+        title: str = Field(min_length=1, max_length=80)
+        question: str = Field(min_length=1, max_length=500)
+        sql: str = Field(min_length=6, max_length=8000)
+        datasource_id: Optional[int] = None
+        chart_type: str = Field(default="table", max_length=20)
+
+    @app.post("/api/schema/upload-csv")
+    def schema_upload_csv(req: CsvUploadReq, auth: dict = Depends(current_auth)):
+        """CSV 一键建库（零 LLM 幻觉，自动推断白名单类型，最高 500 行并注册为用户数据源）"""
+        from src.schema_gen import propose_from_csv, build_ddl, make_db_name
+        import pymysql
+
+        try:
+            clean = propose_from_csv(req.csv_text, table_name=req.table_name)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+        db_name = make_db_name(auth["username"])
+        cfg = app.state.default_db_config
+        if cfg is None:
+            from src.config import DatabaseConfig
+            cfg = DatabaseConfig()
+
+        conn = None
+        try:
+            conn = pymysql.connect(
+                host=cfg.host, port=int(cfg.port), user=cfg.username,
+                password=cfg.password, charset="utf8mb4",
+                connect_timeout=5, read_timeout=30)
+            with conn.cursor() as cur:
+                for sql, params in build_ddl(db_name, clean):
+                    cur.execute(sql, params)
+            conn.commit()
+        except Exception:
+            logger.exception("CSV 建库失败")
+            raise HTTPException(500, "CSV 建库执行失败，请稍后重试")
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        rows_n = len(clean["tables"][0]["rows"])
+        ds_id = app.state.datasources.create(
+            name=f"CSV·{clean['tables'][0]['name'][:20]}", host=cfg.host, port=int(cfg.port),
+            username=cfg.username, password=cfg.password, dbname=db_name,
+            owner=auth["username"])
+        app.state.datasources.record_test(ds_id, True, f"CSV 建库成功，1 张表 / {rows_n} 行")
+        return {"ok": True, "datasource_id": ds_id, "dbname": db_name, "rows": rows_n}
+
+    @app.get("/api/semantic")
+    def list_semantic(datasource_id: Optional[int] = None, auth: dict = Depends(current_auth)):
+        ds_key = f"ds_{datasource_id}" if datasource_id is not None else "default"
+        return {"items": app.state.semantic.list_rules(ds_key)}
+
+    @app.post("/api/semantic")
+    def add_semantic(req: SemanticRuleReq, auth: dict = Depends(current_auth)):
+        ds_key = f"ds_{req.datasource_id}" if req.datasource_id is not None else "default"
+        rid = app.state.semantic.add_rule(
+            ds_key, req.term, req.definition, req.sql_hint, owner=auth["username"])
+        return {"ok": True, "id": rid}
+
+    @app.delete("/api/semantic/{rule_id}")
+    def del_semantic(rule_id: int, auth: dict = Depends(current_auth)):
+        scope = None if auth.get("role") == "admin" else auth["username"]
+        if not app.state.semantic.delete_rule(rule_id, owner=scope):
+            raise HTTPException(404, "语义规则不存在或无权删除")
+        return {"ok": True}
+
+    @app.get("/api/saved-queries")
+    def list_saved_q(auth: dict = Depends(current_auth)):
+        return {"items": app.state.semantic.list_saved_queries(auth["username"])}
+
+    @app.post("/api/saved-queries")
+    def add_saved_q(req: SavedQueryReq, auth: dict = Depends(current_auth)):
+        from src.tools import validate_sql
+        ok, msg = validate_sql(req.sql)
+        if not ok:
+            raise HTTPException(400, f"SQL校验失败: {msg}")
+        qid = app.state.semantic.add_saved_query(
+            auth["username"], req.title, req.question, req.sql,
+            datasource_id=req.datasource_id, chart_type=req.chart_type)
+        return {"ok": True, "id": qid}
+
+    @app.delete("/api/saved-queries/{qid}")
+    def del_saved_q(qid: int, auth: dict = Depends(current_auth)):
+        if not app.state.semantic.delete_saved_query(qid, auth["username"]):
+            raise HTTPException(404, "收藏记录不存在")
+        return {"ok": True}
 
     # ================= 静态资源（已构建的 Vue SPA） =================
     if HAS_SPA:

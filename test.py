@@ -424,10 +424,15 @@ def test_row_limit():
         assert s1.upper().endswith("LIMIT 100"), s1
         print(f"✅ 无上限自动补: {s1}")
 
-        # 2) 子查询里已有 LIMIT → 外层不加（AST识别）
+        # 2) 子查询里已有 LIMIT → 最外层仍须强制补 LIMIT 100（防止子查询绕过外层保护）
         s2 = enforce_row_limit("SELECT * FROM (SELECT * FROM T LIMIT 10) X")
-        assert not s2.upper().endswith("LIMIT 100"), s2
-        print("✅ 已有LIMIT不重复加")
+        assert s2.upper().endswith("LIMIT 100"), s2
+        print("✅ 子查询不绕过外层 LIMIT 100")
+
+        # 2b) 外层 LIMIT 超出上限 → 自动封顶为 LIMIT 100
+        s2b = enforce_row_limit("SELECT * FROM T LIMIT 999999")
+        assert s2b.upper().endswith("LIMIT 100"), s2b
+        print("✅ 超大 LIMIT 自动封顶为 100")
 
         # 3) 显式 LIMIT → 原样返回
         raw3 = "SELECT * FROM T LIMIT 5"

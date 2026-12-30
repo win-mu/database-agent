@@ -121,10 +121,33 @@ class DatabaseAgent(ReActAgent):
         # 工具执行痕迹：供 run_stream 提取结构化事件（sql/result）
         self._last_sql: Optional[str] = None
         self._last_result: Optional[dict] = None
-        # 人工确认闸门：confirm_id → Event/结果（跨线程：SSE线程等待，HTTP线程置位）
+        self.datasource_key: str = "default"
+        # 人工确认闸门：confirm_id → Event/结果/归属人（线程安全，支持并发请求共享注册表）
+        self._confirm_lock = threading.Lock()
         self._confirm_events: dict = {}
         self._confirm_results: dict = {}
+        self._confirm_owners: dict = {}
         print(f"✅ {name} 初始化完成，最大步数: {max_steps}")
+
+    def fork(self, db_config: Optional[DatabaseConfig] = None,
+             datasource_key: str = "default") -> "DatabaseAgent":
+        """创建每请求独立的轻量 Agent 实例，彻底消除全局互斥锁瓶颈：
+        - 共享无状态 LLM 客户端与线程安全的确认闸门注册表
+        - 隔离数据库连接、Schema 缓存、数据源 Few-shot 命名空间、推理历史与中间状态"""
+        child = DatabaseAgent(
+            name=self.name,
+            llm=self.llm,
+            db_config=db_config or self.db_config,
+            system_prompt=self.system_prompt,
+            config=self.config,
+            max_steps=self.max_steps,
+        )
+        child.datasource_key = datasource_key or "default"
+        child._confirm_lock = self._confirm_lock
+        child._confirm_events = self._confirm_events
+        child._confirm_results = self._confirm_results
+        child._confirm_owners = self._confirm_owners
+        return child
 
     # ================= 工具实现 =================
 
@@ -142,7 +165,8 @@ class DatabaseAgent(ReActAgent):
             self.schema_cache = self.db_tool.get_schema_info()
             self.schema_map = self.db_tool.get_schema_map()
 
-        sql = self.sql_generator.generate_sql(input_text, self.schema_cache)
+        sql = self.sql_generator.generate_sql(
+            input_text, self.schema_cache, datasource_key=self.datasource_key)
 
         is_valid, msg = validate_sql(sql)
         if not is_valid:
@@ -189,37 +213,54 @@ class DatabaseAgent(ReActAgent):
 
     # ================= 人工确认闸门 =================
 
-    def _register_confirm(self) -> Tuple[str, threading.Event]:
-        """注册确认事件。⚠️ 必须在 yield 之前注册——
+    def _register_confirm(self, owner: Optional[str] = None) -> Tuple[str, threading.Event]:
+        """注册确认事件（含归属人）。⚠️ 必须在 yield 之前注册——
         消费者拿到 confirm_id 的瞬间就可能来确认，晚一步就 404。"""
         cid = uuid.uuid4().hex[:12]
         ev = threading.Event()
-        self._confirm_events[cid] = ev
+        with self._confirm_lock:
+            self._confirm_events[cid] = ev
+            if owner:
+                self._confirm_owners[cid] = owner
         return cid, ev
 
-    def confirm(self, confirm_id: str, approve: bool) -> bool:
-        """外部（/api/confirm）置位确认结果；线程安全：Event 本身线程安全"""
-        ev = self._confirm_events.get(confirm_id)
-        if ev is None:
-            return False  # 令牌不存在/已过期
-        self._confirm_results[confirm_id] = bool(approve)
+    def confirm_for_user(self, confirm_id: str, approve: bool,
+                         username: Optional[str] = None,
+                         is_admin: bool = False) -> str:
+        """带归属校验的确认置位，返回 'ok' / 'not_found' / 'forbidden'"""
+        with self._confirm_lock:
+            ev = self._confirm_events.get(confirm_id)
+            if ev is None:
+                return "not_found"
+            owner = self._confirm_owners.get(confirm_id)
+            if owner and username and not is_admin and owner != username:
+                return "forbidden"
+            self._confirm_results[confirm_id] = bool(approve)
         ev.set()
-        return True
+        return "ok"
+
+    def confirm(self, confirm_id: str, approve: bool) -> bool:
+        """外部（/api/confirm）置位确认结果（向后兼容旧签名）"""
+        return self.confirm_for_user(confirm_id, approve) == "ok"
 
     def _await_confirm(self, cid: str, ev: threading.Event, timeout: int) -> bool:
         """等待用户决定；超时返回 False（安全默认=取消，绝不默认执行）"""
         try:
             if not ev.wait(timeout=timeout):
                 return False  # 超时
-            return self._confirm_results.get(cid, False)
+            with self._confirm_lock:
+                return self._confirm_results.get(cid, False)
         finally:
-            self._confirm_events.pop(cid, None)
-            self._confirm_results.pop(cid, None)
+            with self._confirm_lock:
+                self._confirm_events.pop(cid, None)
+                self._confirm_results.pop(cid, None)
+                self._confirm_owners.pop(cid, None)
 
     # ================= 流式核心 =================
 
     def run_stream(self, input_text: str,
                    confirm_mode: Optional[str] = None,
+                   owner: Optional[str] = None,
                    **kwargs) -> Iterator[dict]:
         """ReAct 循环生成器：逐步 yield 结构化事件，供 SSE 实时推送给前端。
 
@@ -339,7 +380,7 @@ class DatabaseAgent(ReActAgent):
                     need = (mode == "always") or (
                             mode == "complex_only" and is_complex_sql(self._last_sql))
                     if need:
-                        cid, ev = self._register_confirm()  # ⚠️ 先注册再yield
+                        cid, ev = self._register_confirm(owner=owner)  # ⚠️ 先注册再yield
                         nl = sql_to_nl(self._last_sql) or self._last_sql
                         yield {"type": "sql_preview",
                                "confirm_id": cid,
