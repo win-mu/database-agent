@@ -17,6 +17,7 @@ venv/
 *.db-wal
 *.rdb
 tmp*.db
+tmp*.jsonl
 _tmp_*
 evalcheck_*/
 _write_probe.txt
