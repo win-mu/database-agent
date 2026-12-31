@@ -372,6 +372,7 @@ import AdminUsers from '../components/AdminUsers.vue'
 import SchemaDrawer from '../components/SchemaDrawer.vue'
 import SemanticDrawer from '../components/SemanticDrawer.vue'
 import { exportQueryCsv, submitQueryFeedback, uploadDuckdbFile, transcribeAudio } from '../api'
+import { startWavRecording } from '../wavRecorder'
 
 const router = useRouter()
 const username = localStorage.getItem('nl2sql_user') || 'admin'
@@ -598,93 +599,66 @@ async function onDuckFileChange(e) {
   }
 }
 
-// ---- 语音输入：优先浏览器原生 Web Speech API，其次后端 /api/asr ----
-function stopVoiceSession() {
-  if (speechRec) {
-    try { speechRec.stop() } catch { /* ignore */ }
-    speechRec = null
+let wavSession = null
+let voiceAutoStopTimer = null
+
+async function stopVoiceSession() {
+  if (voiceAutoStopTimer) {
+    clearTimeout(voiceAutoStopTimer)
+    voiceAutoStopTimer = null
   }
-  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-    try { mediaRecorder.stop() } catch { /* ignore */ }
+  if (!wavSession) {
+    voiceRecording.value = false
+    return
   }
+  const sess = wavSession
+  wavSession = null
   voiceRecording.value = false
+  voiceTranscribing.value = true
+  try {
+    const blob = await sess.stop()
+    if (!blob || !blob.size) {
+      ElMessage.warning('未录到有效声音，请重试')
+      return
+    }
+    const { data } = await transcribeAudio(blob, 'voice.wav')
+    if (data?.text) {
+      question.value = question.value ? `${question.value} ${data.text}` : data.text
+      ElMessage.success('语音识别完成')
+    } else {
+      ElMessage.warning('未识别到有效语音内容，请靠近麦克风重试')
+    }
+  } catch { /* 拦截器已提示 */ } finally {
+    voiceTranscribing.value = false
+  }
+}
+
+async function startMediaRecorderFallback() {
+  try {
+    wavSession = await startWavRecording()
+    voiceRecording.value = true
+    voiceAutoStopTimer = setTimeout(() => {
+      if (wavSession) stopVoiceSession()
+    }, 30000)
+    ElMessage.info('正在录音，说完再次点击麦克风结束（最长30秒）')
+  } catch (err) {
+    wavSession = null
+    voiceRecording.value = false
+    const isWeChat = /MicroMessenger/i.test(navigator.userAgent)
+    ElMessage.warning(
+      isWeChat
+        ? '微信内置浏览器限制网页麦克风，请点右上角「···」在系统浏览器打开'
+        : `无法启动麦克风（${err?.name || err?.message || '权限被拒'}），请在浏览器地址栏允许麦克风权限`,
+    )
+  }
 }
 
 async function toggleVoiceInput() {
   if (voiceRecording.value) {
-    stopVoiceSession()
+    await stopVoiceSession()
     return
   }
-  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
-  if (SpeechRec) {
-    try {
-      const rec = new SpeechRec()
-      rec.lang = 'zh-CN'
-      rec.interimResults = true
-      rec.continuous = false
-      const baseText = question.value ? question.value + ' ' : ''
-      rec.onstart = () => { voiceRecording.value = true }
-      rec.onresult = (ev) => {
-        let txt = ''
-        for (let i = 0; i < ev.results.length; i++) {
-          txt += ev.results[i][0]?.transcript || ''
-        }
-        if (txt.trim()) question.value = (baseText + txt).trim()
-      }
-      rec.onerror = (ev) => {
-        voiceRecording.value = false
-        speechRec = null
-        if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
-          ElMessage.warning('未获得麦克风权限（HTTPS 域名启用后可完整使用浏览器语音）')
-        } else if (ev.error !== 'no-speech' && ev.error !== 'aborted') {
-          ElMessage.warning(`语音识别中断：${ev.error}`)
-        }
-      }
-      rec.onend = () => {
-        voiceRecording.value = false
-        speechRec = null
-      }
-      speechRec = rec
-      rec.start()
-      return
-    } catch {
-      speechRec = null
-    }
-  }
-
-  // 降级通道：MediaRecorder 录音上传 /api/asr
-  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-    ElMessage.warning('当前浏览器或 HTTP 环境暂不支持麦克风，待 HTTPS 域名启用后即可使用语音输入')
-    return
-  }
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-    mediaChunks = []
-    mediaRecorder = new MediaRecorder(stream)
-    mediaRecorder.ondataavailable = (ev) => { if (ev.data?.size) mediaChunks.push(ev.data) }
-    mediaRecorder.onstop = async () => {
-      stream.getTracks().forEach((t) => t.stop())
-      voiceRecording.value = false
-      const blob = new Blob(mediaChunks, { type: mediaRecorder?.mimeType || 'audio/webm' })
-      mediaRecorder = null
-      if (!blob.size) return
-      voiceTranscribing.value = true
-      try {
-        const { data } = await transcribeAudio(blob)
-        if (data?.text) {
-          question.value = question.value ? `${question.value} ${data.text}` : data.text
-          ElMessage.success('语音识别完成')
-        }
-      } catch { /* 拦截器已提示 */ } finally {
-        voiceTranscribing.value = false
-      }
-    }
-    mediaRecorder.start()
-    voiceRecording.value = true
-    ElMessage.info('正在录音，说完再次点击麦克风结束')
-  } catch {
-    ElMessage.warning('无法启动麦克风，请检查权限或在 HTTPS 环境下使用')
-  }
+  await startMediaRecorderFallback()
 }
 
 onUnmounted(() => stopVoiceSession())

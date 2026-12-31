@@ -1168,6 +1168,22 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
                     ds_id, req.approve, req.days, auth["username"])
         return {"ok": True, **res}
 
+    @app.get("/api/datasources/{ds_id}/preview")
+    def datasource_preview(ds_id: int, table: Optional[str] = None, limit: int = 5,
+                           auth: dict = Depends(current_auth)):
+        """返回 DuckDB 上传库的表结构与前 N 行样本预览（按属主隔离，只读防注入）"""
+        cfg = _resolve_ds_config(ds_id, auth)
+        if cfg is None or getattr(cfg, "host", "") != "duckdb":
+            raise HTTPException(400, "当前仅支持对 DuckDB 上传文件库进行样本预览")
+        tool = _make_query_tool(cfg)
+        try:
+            data = tool.get_table_preview(table_name=table, limit=limit)
+            if data.get("error"):
+                raise HTTPException(404 if "不存在" in data["error"] else 500, data["error"])
+            return {"ok": True, **data}
+        finally:
+            tool.disconnect()
+
     @app.post("/api/duckdb/upload")
     async def upload_duckdb_file(
         file: UploadFile = File(...),

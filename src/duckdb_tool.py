@@ -384,6 +384,45 @@ class DuckDBQueryTool:
 
     get_schema_structured = get_schema_detail
 
+    def get_table_preview(self, table_name: Optional[str] = None, limit: int = 5) -> Dict[str, Any]:
+        """安全返回 DuckDB 表的前 N 行样本（表名强制白名单校验，防止 SQL 注入）"""
+        safe_limit = max(1, min(int(limit or 5), 20))
+        if not self._ensure():
+            return {"tables": [], "error": "无法打开 DuckDB 数据文件"}
+        try:
+            all_tables = [
+                r[0] for r in self.connection.execute(
+                    "SELECT DISTINCT table_name FROM information_schema.columns "
+                    "WHERE table_schema = 'main' ORDER BY table_name"
+                ).fetchall()
+            ]
+            if table_name:
+                if table_name not in all_tables:
+                    return {"tables": [], "error": f"表 {table_name} 不存在"}
+                targets = [table_name]
+            else:
+                targets = all_tables[:5]
+
+            previews = []
+            for tbl in targets:
+                q_tbl = str(tbl).replace('"', '""')
+                total = self.connection.execute(f'SELECT COUNT(*) FROM "{q_tbl}"').fetchone()[0]
+                cur = self.connection.execute(f'SELECT * FROM "{q_tbl}" LIMIT {safe_limit}')
+                cols = [d[0] for d in cur.description] if cur.description else []
+                rows = [
+                    ["" if v is None else v for v in row]
+                    for row in cur.fetchall()
+                ]
+                previews.append({
+                    "name": tbl,
+                    "total_rows": int(total),
+                    "columns": cols,
+                    "rows": rows,
+                })
+            return {"tables": previews, "engine": "duckdb"}
+        except Exception as e:
+            return {"tables": [], "error": f"预览表数据失败: {e}"}
+
     def get_schema_info(self) -> str:
         if not self._ensure():
             return "无法打开 DuckDB 数据文件"
