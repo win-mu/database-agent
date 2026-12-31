@@ -301,3 +301,11 @@ def test_http_duckdb_upload_preview_export_and_asr(api_client):
     )
     assert asr.status_code == 503
     assert "ASR_API_KEY" in asr.json()["detail"]
+
+    # 6) /api/auth/demo 一键演示登录（免密签发低权限 demo JWT）
+    demo_r = client.post("/api/auth/demo")
+    assert demo_r.status_code == 200, demo_r.text
+    demo_data = demo_r.json()
+    assert demo_data["username"] == "demo" and demo_data["role"] == "demo"
+    assert demo_data.get("access_token")
+

@@ -33,6 +33,7 @@
 import json
 import logging
 import os
+import secrets
 import threading
 import time
 import uuid
@@ -454,6 +455,26 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         return {"access_token": issue_token(user["username"], user["role"]),
                 "token_type": "bearer", "role": user["role"],
                 "username": user["username"]}
+
+    @app.post("/api/auth/demo")
+    def demo_login(request: Request):
+        """一键演示体验登录（免输入密码，强制低权限 role=demo，受全站限额保护）"""
+        status = app.state.users.get_status("demo")
+        if status is None:
+            # 首次调用自动创建不可猜随机口令的 demo 账号，绝不硬编码弱口令
+            err = app.state.users.create_by_admin("demo", secrets.token_urlsafe(24), role="demo")
+            if err:
+                raise HTTPException(500, f"演示账号初始化失败: {err}")
+            status = app.state.users.get_status("demo")
+        if status.get("disabled"):
+            raise HTTPException(403, "演示体验暂已关闭，请注册或使用已有账号登录")
+        logger.info("一键演示登录: ip=%s", _client_ip(request))
+        return {
+            "access_token": issue_token("demo", status.get("role") or "demo"),
+            "token_type": "bearer",
+            "role": status.get("role") or "demo",
+            "username": "demo",
+        }
 
     @app.post("/api/auth/password")
     def change_password(req: PasswordReq,

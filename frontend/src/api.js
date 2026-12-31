@@ -87,4 +87,7 @@ export const transcribeAudio = (blob, filename = 'voice.webm') => {
   })
 }
 
+export const previewDatasource = (id, limit = 5) =>
+  api.get(`/datasources/${id}/preview`, { params: { limit } })
+
 export default api

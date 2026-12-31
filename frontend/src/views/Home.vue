@@ -142,8 +142,11 @@
                       @click="toggleVoiceInput">
                 {{ voiceTranscribing ? '⏳' : (voiceRecording ? '⏹' : '🎙️') }}
               </button>
-              <button class="send-btn" :disabled="running || !question.trim()" @click="run">
-                <span v-if="running" class="dotspin"></span>{{ running ? '思考中' : '发送' }}
+              <button v-if="running" type="button" class="send-btn" style="background:#7f1d1d;border-color:#ef4444;" @click="stopQuery">
+                ⏹ 停止
+              </button>
+              <button v-else class="send-btn" :disabled="!question.trim()" @click="run">
+                发送
               </button>
             </div>
           </div>
@@ -462,6 +465,15 @@ const activeExamples = computed(() => {
 })
 
 // ---- 查询（对话流） ----
+let queryAbortCtrl = null
+
+function stopQuery() {
+  if (queryAbortCtrl) {
+    queryAbortCtrl.abort()
+    queryAbortCtrl = null
+  }
+}
+
 async function run() {
   const q = question.value.trim()
   if (!q || running.value) return
@@ -469,10 +481,12 @@ async function run() {
   const ds = dsOptions.value.find((d) => d.id === datasourceId.value)
   pending.value = { question: q, dsName: ds ? ds.name : '', events: [] }
   running.value = true
+  queryAbortCtrl = new AbortController()
   scrollToBottom()
   try {
     const resp = await fetch('/api/query', {
       method: 'POST',
+      signal: queryAbortCtrl.signal,
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${localStorage.getItem('nl2sql_token')}`,
@@ -516,9 +530,14 @@ async function run() {
     // 本轮结束 → 归档
     if (pending.value) messages.value.push(pending.value)
   } catch (e) {
-    ElMessage.error('连接异常: ' + e.message)
+    if (e?.name === 'AbortError') {
+      ElMessage.info('已停止生成')
+    } else {
+      ElMessage.error('连接异常: ' + e.message)
+    }
     if (pending.value?.events?.length) messages.value.push(pending.value)
   } finally {
+    queryAbortCtrl = null
     pending.value = null
     running.value = false
   }

@@ -56,6 +56,7 @@
                   <span v-else class="testmsg muted">未测试</span>
                 </td>
                 <td class="ops">
+                  <button v-if="row.host === 'duckdb'" class="linkbtn" @click="openPreview(row)">预览数据</button>
                   <button class="linkbtn" :disabled="testingId === row.id" @click="testOne(row)">
                     {{ testingId === row.id ? '测试中…' : '测试' }}
                   </button>
@@ -101,6 +102,7 @@
             </div>
             <div v-if="row.last_test_msg" class="dcard-msg">{{ row.last_test_msg }}</div>
             <div class="dcard-ops">
+              <button v-if="row.host === 'duckdb'" class="btn sm ghost" @click="openPreview(row)">预览数据</button>
               <button class="btn sm ghost" :disabled="testingId === row.id" @click="testOne(row)">
                 {{ testingId === row.id ? '测试中…' : '测试连接' }}
               </button>
@@ -157,6 +159,28 @@
       </template>
     </el-dialog>
 
+    <el-dialog v-model="previewDlg" :title="`数据预览 · ${previewTitle}`" width="760px" align-center destroy-on-close>
+      <div v-if="previewLoading" class="empty">正在读取前 5 行样本…</div>
+      <div v-else-if="!previewTables.length" class="empty">暂无可预览的表数据</div>
+      <div v-else style="max-height:60vh;overflow:auto;">
+        <div v-for="tbl in previewTables" :key="tbl.name" style="margin-bottom:18px;">
+          <div style="font-weight:600;margin-bottom:8px;color:#fde68a;">
+            表 {{ tbl.name }} <span class="muted" style="font-weight:400;font-size:12px;">（共 {{ tbl.total_rows }} 行，展示前 {{ tbl.rows.length }} 行）</span>
+          </div>
+          <div style="overflow-x:auto;border:1px solid rgba(251,191,36,0.18);border-radius:8px;">
+            <table class="dtable" style="font-size:12px;">
+              <thead><tr><th v-for="c in tbl.columns" :key="c">{{ c }}</th></tr></thead>
+              <tbody>
+                <tr v-for="(r, idx) in tbl.rows" :key="idx">
+                  <td v-for="(cell, ci) in r" :key="ci">{{ cell }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </el-dialog>
+
     <el-dialog v-model="extendDlg" title="申请延长文件库保存期（+30 天）" width="440px">
       <p class="hint" style="margin:0 0 10px">
         目标库：<b>{{ extendTarget?.name }}</b>（当前到期：{{ extendTarget?.expires_at?.slice(0, 10) || '-' }}）
@@ -199,6 +223,10 @@ const extendDlg = ref(false)
 const extendTarget = ref(null)
 const extendReason = ref('')
 const extendSaving = ref(false)
+const previewDlg = ref(false)
+const previewLoading = ref(false)
+const previewTitle = ref('')
+const previewTables = ref([])
 const form = reactive({
   name: '', host: '', port: 3306,
   username: '', password: '', dbname: '',
@@ -220,6 +248,19 @@ async function load() {
     quotaBytes.value = data.quota_bytes || (10 * 1024 * 1024)
   } finally {
     loading.value = false
+  }
+}
+
+async function openPreview(row) {
+  previewTitle.value = row.name
+  previewTables.value = []
+  previewDlg.value = true
+  previewLoading.value = true
+  try {
+    const { data } = await api.get(`/datasources/${row.id}/preview`, { params: { limit: 5 } })
+    previewTables.value = data.tables || []
+  } catch { /* 拦截器已提示 */ } finally {
+    previewLoading.value = false
   }
 }
 
