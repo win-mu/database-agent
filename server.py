@@ -1031,10 +1031,14 @@ def create_app(agent_factory: Optional[Callable] = None) -> FastAPI:
         if not ok:
             raise HTTPException(400, f"SQL校验失败: {msg}")
         export_limit = int(os.getenv("EXPORT_MAX_ROWS", "5000"))
-        safe_sql = enforce_row_limit(req.sql, max_rows=export_limit)
         cfg = _resolve_ds_config(req.datasource_id, auth)
         if cfg is None:
             raise HTTPException(400, "默认数据源未初始化")
+        if getattr(cfg, "host", "") == "duckdb":
+            from src.duckdb_tool import DuckDBQueryTool
+            safe_sql = DuckDBQueryTool._enforce_duckdb_limit(req.sql, max_rows=export_limit)
+        else:
+            safe_sql = enforce_row_limit(req.sql, max_rows=export_limit)
         tool = _make_query_tool(cfg)
         try:
             res = tool.execute_query(safe_sql)
